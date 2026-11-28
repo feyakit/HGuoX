@@ -88,6 +88,17 @@ pub fn first_budget(ms: u64, rtt_ms: u64) {
     net(&format!("[net] first budget={ms}ms rtt={rtt_ms}ms"));
 }
 
+/// 探活预算的实际生效值（3.0.22-c）：`[net] probe budget=1500 reason=never-succeeded`。
+///
+/// 与 `[net] first budget=…` 分开打：前者是**探活**（从没成功过的 origin 快速判死），
+/// 后者是**内容请求**（按实测 RTT 自适应 3–6s）。真机复测就看这两行谁多谁少。
+pub fn probe_budget(ms: u64, reason: &str) {
+    net(&format!(
+        "[net] probe budget={ms} reason={}",
+        clean(reason, "-")
+    ));
+}
+
 /// 这一轮探测真正发出去了几条：`[net] probe used=6/10`（3.0.22-b）。
 pub fn probe_used(used: usize, total: usize) {
     net(&format!("[net] probe used={used}/{total}"));

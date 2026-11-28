@@ -62,6 +62,13 @@ const PROCESS_PROBE_BUDGET: usize = PROBE_BUDGET;
 /// 探测并发上限（个位数）。被墙网络里 4 条并发足够在 2–4 秒内出结果，
 /// 又不会像以前那样一次把 40+ 条请求塞进连接池排队。
 const PROBE_CONCURRENCY: usize = 4;
+/// 3.0.22-c：4 个槽里**永久保留 1 个**给「种子 / last-good」探活。
+///
+/// 真机根因（小米九 / c6768be）：死族把 4 条槽全占了，可用族的探活只能排队。
+/// 种子与 last-good 是「最可能能用的那几条」，它们必须随时能上场。
+const PROBE_RESERVED_SLOTS: usize = 1;
+/// 3.0.22-c：从没成功过的族，同一时刻只放 1 条探活（死族并发上限）。
+const PROBE_DEAD_FAMILY_LIMIT: usize = 1;
 const MIRROR_CACHE_TTL: Duration = Duration::from_secs(300);
 const MAIN_HEAD_START: Duration = Duration::from_millis(1000);
 const SETTLE_GRACE: Duration = Duration::from_millis(350);
@@ -900,7 +907,12 @@ async fn probe_hit(tier: &'static str, raw: &str) -> Hit {
 struct ProbeGate {
     /// `None` = 用全进程共享的那一份（自动选线）；`Some` = 自己一份（手动测速 / 单测）。
     left: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
-    sem: Option<std::sync::Arc<tokio::sync::Semaphore>>,
+}
+
+/// 一次探活占住的并发槽（族闸门 + 池槽位），drop 即归还。
+struct ProbeSlots {
+    _family: Option<tokio::sync::OwnedSemaphorePermit>,
+    _slot: tokio::sync::OwnedSemaphorePermit,
 }
 
 /// 全进程共用的探测预算（3.0.22）：一次冷启动最多 8 条自动探活。
@@ -909,25 +921,60 @@ static PROCESS_PROBES_LEFT: std::sync::atomic::AtomicUsize =
 /// `[net] probe budget exhausted` 只打一次（否则每条被放弃的候选都刷一行）。
 static PROBE_EXHAUSTED_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn process_sem() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+/// 通用并发槽（3.0.22-c）：`PROBE_CONCURRENCY` 减掉给种子 / last-good 的保留槽。
+///
+/// 真机根因（小米九 / c6768be / 清数据冷启 ×5）：4 条并发槽被死族占满（每条按
+/// 3–6 秒的自适应首枪预算挂住），可用族的探活只能排队，首屏中位 6.22s。
+/// 所以把「能用的那几条」的槽位从结构上留出来 —— 死族再多也抢不走。
+fn general_sem() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
     static SEM: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
-    SEM.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(PROBE_CONCURRENCY)))
+    SEM.get_or_init(|| {
+        std::sync::Arc::new(tokio::sync::Semaphore::new(
+            PROBE_CONCURRENCY - PROBE_RESERVED_SLOTS,
+        ))
+    })
+}
+
+/// 保留槽（3.0.22-c）：只给 `tier=seed` / `last-good*` 用，平时空着也不借给死族。
+fn reserved_sem() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(PROBE_RESERVED_SLOTS)))
+}
+
+/// 「从没成功过」的族共用的闸门：同族同时只放 [`PROBE_DEAD_FAMILY_LIMIT`] 条（3.0.22-c）。
+///
+/// 一族 8 个随机子域整族不可用时，以前一次能占满 4 条槽；现在一族最多 1 条，
+/// 剩下的槽位留给别的族（真机：`*.wsaditmwl.cc` / `*.hvgbwwrxd.cc` 才是能用的）。
+fn family_sem(family: &str) -> std::sync::Arc<tokio::sync::Semaphore> {
+    static MAP: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Semaphore>>>,
+    > = std::sync::OnceLock::new();
+    let map = MAP.get_or_init(Default::default);
+    let mut guard = match map.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard
+        .entry(family.to_string())
+        .or_insert_with(|| {
+            std::sync::Arc::new(tokio::sync::Semaphore::new(PROBE_DEAD_FAMILY_LIMIT))
+        })
+        .clone()
 }
 
 impl ProbeGate {
-    /// 自带预算的闸门（手动测速 / 单测）：预算与并发都只属于这一次调用。
+    /// 自带预算的闸门（手动测速 / 单测）：预算只属于这一次调用。
     fn new(budget: usize) -> Self {
         Self {
             left: Some(std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(
                 budget.min(MIRROR_MAX + 4),
             ))),
-            sem: None,
         }
     }
 
     /// 全进程共享的闸门（所有自动选线路径都用它）。
     fn process() -> Self {
-        Self { left: None, sem: None }
+        Self { left: None }
     }
 
     fn left_of(&self) -> usize {
@@ -935,6 +982,11 @@ impl ProbeGate {
             Some(left) => left.load(std::sync::atomic::Ordering::Relaxed),
             None => PROCESS_PROBES_LEFT.load(std::sync::atomic::Ordering::Relaxed),
         }
+    }
+
+    /// `true` = 全进程共享的闸门（自动选线）；`false` = 自带预算（手动测速 / 单测）。
+    fn shared(&self) -> bool {
+        self.left.is_none()
     }
 
     /// 用掉一个名额；用光了返回 false（并保证日志只打一次）。
@@ -951,18 +1003,36 @@ impl ProbeGate {
     }
 
     /// 拿一个探测名额（同时占一个并发槽）。预算用尽返回 None。
-    async fn slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    ///
+    /// 3.0.22-c 的三个约束都在这里：
+    ///  * `reserved`（`tier=seed` / `last-good*`）抢不到通用槽时可以落**保留槽**，
+    ///    死族只走通用槽 —— 可用族永远不会被死族排队排死；
+    ///  * `family`（从没成功过的族）先拿族闸门，同族同时只放 1 条；
+    ///  * 先抢槽、后扣预算（并发下不能先扣后排队，否则排队的一进来就把预算吃光）。
+    async fn slot(&self, reserved: bool, family: Option<String>) -> Option<ProbeSlots> {
         if self.left_of() == 0 {
             note_probe_exhausted(self.left.is_none());
             return None;
         }
-        let sem = match &self.sem {
-            Some(sem) => sem.clone(),
-            None => process_sem().clone(),
+        let family_permit = match family {
+            Some(family) => Some(family_sem(&family).acquire_owned().await.ok()?),
+            None => None,
         };
-        let permit = sem.acquire_owned().await.ok()?;
-        /* 抢到槽之后再扣预算：并发下不能先扣后排队，否则排队的一进来就把预算吃光 */
-        self.take_one().then_some(permit)
+        let slot = if let Ok(permit) = general_sem().clone().try_acquire_owned() {
+            permit
+        } else if reserved {
+            match reserved_sem().clone().try_acquire_owned() {
+                Ok(permit) => permit,
+                /* 保留槽也满了（另一条种子 / last-good 在飞）：老老实实排通用槽 */
+                Err(_) => general_sem().clone().acquire_owned().await.ok()?,
+            }
+        } else {
+            general_sem().clone().acquire_owned().await.ok()?
+        };
+        self.take_one().then_some(ProbeSlots {
+            _family: family_permit,
+            _slot: slot,
+        })
     }
 
     /// 剩余预算（单测用：验证「20 个并发只放行 8 个」）。
@@ -1008,9 +1078,14 @@ fn reset_process_probe_budget() {
     use std::sync::atomic::Ordering;
     PROCESS_PROBES_LEFT.store(PROCESS_PROBE_BUDGET, Ordering::Relaxed);
     PROBE_EXHAUSTED_LOGGED.store(false, Ordering::Relaxed);
-    if let Some(sem) = process_sem().try_acquire_many(PROBE_CONCURRENCY as u32).ok() {
-        sem.forget();
-        process_sem().add_permits(PROBE_CONCURRENCY);
+    for (sem, total) in [
+        (general_sem(), PROBE_CONCURRENCY - PROBE_RESERVED_SLOTS),
+        (reserved_sem(), PROBE_RESERVED_SLOTS),
+    ] {
+        if let Ok(permit) = sem.clone().try_acquire_many_owned(total as u32) {
+            permit.forget();
+            sem.add_permits(total);
+        }
     }
 }
 
@@ -1057,6 +1132,18 @@ async fn probe_hit_with(tier: &'static str, raw: &str, timeout: Duration, gate: 
        所以探活在总预算内重试到成功（或预算用尽），不再单发一次定生死。
        3.0.21：重试次数受共用预算约束（见 [`ProbeGate`]），不再是无上限地 ×3。 */
     let attempts = if crate::line_health::ever_succeeded(&origin) { 3 } else { 2 };
+    /* 3.0.22-c：从没成功过的 origin 如果是一次「黑洞超时」，再试只是把并发槽再占
+       1.5 秒、把探测预算再吃掉一条 —— 直接判死，把槽让给下一个候选。
+       快失败（refused / TLS RST，0.1–0.3s）仍然重试：这类网络对握手是概率性阻断。 */
+    let retry_after_timeout = crate::line_health::ever_succeeded(&origin);
+    /* 种子与 last-good 可以落保留槽；死族（从没成功过）同族一次只放 1 条。
+       手动测速（自带预算的 gate）是用户显式点的：不受族闸门限制，也可以落保留槽。 */
+    let reserved = !gate.shared() || tier == "seed" || tier.starts_with("last-good");
+    let family = if !retry_after_timeout && gate.shared() {
+        Some(family_of(&origin))
+    } else {
+        None
+    };
     let deadline = started + timeout;
     let mut attempt = 0;
     loop {
@@ -1066,13 +1153,13 @@ async fn probe_hit_with(tier: &'static str, raw: &str, timeout: Duration, gate: 
             hit.error.get_or_insert_with(|| format!("视频接口探测超时（{} 秒）", timeout.as_secs()));
             break;
         }
-        let Some(_permit) = gate.slot().await else {
+        let Some(_permit) = gate.slot(reserved, family.clone()).await else {
             hit.error.get_or_insert_with(|| "探测预算已用尽（3.0.22：一次冷启动全进程 ≤8 条探活）".into());
             break;
         };
         match tokio::time::timeout(
             remaining,
-            crate::net::edge_once(&origin, "GET", AUTO_PROBE_PATH, None, None),
+            crate::net::edge_probe(&origin, "GET", AUTO_PROBE_PATH, None, None),
         )
         .await
         {
@@ -1083,13 +1170,17 @@ async fn probe_hit_with(tier: &'static str, raw: &str, timeout: Duration, gate: 
                 if !hit.ok {
                     /* 上游停了边缘信封时，信封这条路会返回「接口已停用」；
                        虽然 net.rs 里已有自动直连兜底，探活这里再兜一层，避免因为
-                       envelope/缓存状态差异把一条真能用的镜像判死。 */
-                    match crate::net::probe_direct(&origin).await {
-                        Ok(true) => {
+                       envelope/缓存状态差异把一条真能用的镜像判死。
+                       3.0.22-c：这一发直连也要吃探活预算（以前它能绕过 deadline 挂到
+                       客户端的默认超时，死族因此把槽占得更久）。 */
+                    let direct_budget = crate::net::probe_budget_for(&origin);
+                    match tokio::time::timeout(direct_budget, crate::net::probe_direct(&origin)).await {
+                        Ok(Ok(true)) => {
                             hit.ok = true;
                         }
-                        Ok(false) => hit.error = Some("接口未返回有效视频列表数据".into()),
-                        Err(error) => hit.error = Some(error),
+                        Ok(Ok(false)) => hit.error = Some("接口未返回有效视频列表数据".into()),
+                        Ok(Err(error)) => hit.error = Some(error),
+                        Err(_) => hit.error = Some("视频接口探测超时（探活预算）".into()),
                     }
                 }
                 break;
@@ -1108,6 +1199,9 @@ async fn probe_hit_with(tier: &'static str, raw: &str, timeout: Duration, gate: 
             }
             Err(_) => {
                 hit.error = Some(format!("视频接口探测超时（{} 秒）", timeout.as_secs()));
+                if !retry_after_timeout {
+                    break;
+                }
             }
         }
         if attempt >= attempts {
@@ -1891,7 +1985,7 @@ mod tests {
             let inflight = inflight.clone();
             let peak = peak.clone();
             set.spawn(async move {
-                let Some(_permit) = gate.slot().await else { return false };
+                let Some(_permit) = gate.slot(false, None).await else { return false };
                 let now = inflight.fetch_add(1, Ordering::SeqCst) + 1;
                 peak.fetch_max(now, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1922,7 +2016,7 @@ mod tests {
         let first = ProbeGate::process();
         let mut granted = 0;
         for _ in 0..6 {
-            if first.slot().await.is_some() {
+            if first.slot(false, None).await.is_some() {
                 granted += 1;
             }
         }
@@ -1932,15 +2026,90 @@ mod tests {
         let second = ProbeGate::process();
         let mut more = 0;
         for _ in 0..6 {
-            if second.slot().await.is_some() {
+            if second.slot(false, None).await.is_some() {
                 more += 1;
             }
         }
         assert_eq!(more, 2, "全进程总共只放行 8 条探活，第二次选线只剩 2 条");
         assert_eq!(second.left(), 0, "预算扣干净");
-        assert!(ProbeGate::process().slot().await.is_none(), "用尽之后一条都不再发");
+        assert!(ProbeGate::process().slot(false, None).await.is_none(), "用尽之后一条都不再发");
         reset_process_probe_budget();
         assert_eq!(ProbeGate::process().left(), PROBE_BUDGET, "复位后预算回到满额");
+    }
+
+    /// 3.0.22-c 改法二（a）：通用槽被死族占满时，种子 / last-good 仍必须能上场。
+    ///
+    /// 真机根因（小米九 / c6768be / 清数据冷启 ×5）：4 条并发槽被死族占满，
+    /// 可用族（`*.wsaditmwl.cc` / `*.hvgbwwrxd.cc`）的探活只能排队，首屏中位 6.22s。
+    #[tokio::test]
+    async fn seed_probe_keeps_a_reserved_slot_when_dead_families_fill_the_pool() {
+        let _guard = crate::line_health::test_state_lock();
+        reset_process_probe_budget();
+        let gate = ProbeGate::process();
+
+        /* 熟族把通用槽全占满（= 真机里死族各占一条 1.5s 起的短探活） */
+        let mut held = Vec::new();
+        for index in 0..(PROBE_CONCURRENCY - PROBE_RESERVED_SLOTS) {
+            let family = family_of(&format!("https://thu.dead{index}.example"));
+            held.push(
+                gate.slot(false, Some(family))
+                    .await
+                    .expect("通用槽还没满时应当立刻拿到"),
+            );
+        }
+
+        /* 再来一条死族：只许排队（不能抢走保留槽） */
+        let late = tokio::time::timeout(
+            Duration::from_millis(80),
+            gate.slot(false, Some(family_of("https://thu.late.example"))),
+        )
+        .await;
+        assert!(late.is_err(), "死族不许越过通用槽上限（通用槽 3 个）");
+
+        /* 种子：立刻落保留槽 */
+        let seed = tokio::time::timeout(
+            Duration::from_millis(80),
+            gate.slot(true, Some(family_of("https://thu.wsaditmwl.cc"))),
+        )
+        .await
+        .expect("种子探活不许被死族排队排死");
+        assert!(seed.is_some(), "种子必须能拿到保留槽");
+
+        drop(seed);
+        drop(held);
+        reset_process_probe_budget();
+    }
+
+    /// 3.0.22-c 改法二（b）：从没成功过的族同时只放 1 条探活。
+    ///
+    /// 一族 8 个随机子域整族不可用时（真机 `*.qxeylvrkf.cc`），以前一次能占满 4 条槽。
+    #[tokio::test]
+    async fn dead_family_probes_are_serialised_to_one_at_a_time() {
+        let _guard = crate::line_health::test_state_lock();
+        reset_process_probe_budget();
+        let gate = ProbeGate::process();
+        let family = family_of("https://thu.qxeylvrkf.cc");
+
+        let first = gate
+            .slot(false, Some(family.clone()))
+            .await
+            .expect("第一条应当拿到槽");
+        let second = tokio::time::timeout(
+            Duration::from_millis(80),
+            gate.slot(false, Some(family.clone())),
+        )
+        .await;
+        assert!(second.is_err(), "同族第二条第必须等第一条让出槽位");
+
+        drop(first);
+        let third = tokio::time::timeout(
+            Duration::from_millis(150),
+            gate.slot(false, Some(family)),
+        )
+        .await
+        .expect("第一条让出槽位后同族下一条要能继续");
+        assert!(third.is_some(), "族闸门要在 drop 之后立刻归还");
+        reset_process_probe_budget();
     }
 
     /// 3.0.22 A5：探活通过的内置种子可以被切成线路，但**不带凭据**。

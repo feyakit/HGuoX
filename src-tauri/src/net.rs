@@ -1557,6 +1557,18 @@ const FIRST_CONNECT_CEIL_MS: u64 = 6_000;
 /// 预算 = RTT × 这个倍数（一次完整的信封请求 ≈ 2 个 RTT 量级，留一点余量）。
 const FIRST_CONNECT_RTT_FACTOR: u64 = 2;
 
+/// **探活**对「从没成功过」的 origin 用的固定短预算（3.0.22-c，需求区间 1.2–1.5s）。
+///
+/// 真机根因（小米九 / c6768be / 清数据冷启 ×5，首屏中位 6.22s）：自适应把首枪预算
+/// 抬到 3–6 秒之后，**从没成功过的死族也吃这份长预算** —— 黑洞 origin 一次尝试挂满
+/// 3–6 秒 ×2 次重试，4 条并发槽被死族占满，真正可用的族（`*.wsaditmwl.cc` /
+/// `*.hvgbwwrxd.cc`）的探活只能排队。
+///
+/// 探活要回答的是「谁通」而不是「把内容拉回来」，死族 1.5 秒判死就够；
+/// 长预算（自适应 3–6s）只留给**内容请求**（见 [`request_budget_for`]）。
+/// 快失败（refused / TLS RST，0.1–0.3s）本来就不受这条约束影响。
+const PROBE_NEVER_BUDGET_MS: u64 = 1_500;
+
 /// 最近观察到的「成功请求耗时」（毫秒，进程内；0 = 还没有样本）。
 ///
 /// 只记**成功**的请求：被墙线路的失败耗时（0.09–0.15s 的 refused）会把 RTT 估得虚低。
@@ -1631,6 +1643,41 @@ pub fn request_budget_for(origin: &str) -> Duration {
         ms.min(first)
     };
     Duration::from_millis(capped)
+}
+
+/// 已经打过 `probe budget` 的 origin（每个 origin 每次进程只打一行，避免刷屏）。
+static LOGGED_PROBE_BUDGET: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
+    std::sync::Mutex::new(None);
+
+/// 探活「从没成功过」的 origin 时打一行：`[net] probe budget=1500 reason=never-succeeded`。
+fn log_probe_budget(origin: &str) {
+    let first = {
+        let mut slot = match LOGGED_PROBE_BUDGET.lock() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        slot.get_or_insert_with(std::collections::HashSet::new)
+            .insert(origin.to_string())
+    };
+    if first {
+        crate::netlog::probe_budget(PROBE_NEVER_BUDGET_MS, "never-succeeded");
+    }
+}
+
+/// **探活**请求的预算（3.0.22-c）：从没成功过的 origin 固定短预算快速判死。
+///
+/// 与 [`request_budget_for`]（内容请求）分开是这次修复的核心：预算自适应到 3–6 秒
+/// 保护的是「慢但能用」的线路，而死族（从没成功过的 origin）只需要确定它不通。
+/// 两者共用一个值的结果就是死族把并发槽按 3–6 秒占满，可用族排队到 6 秒以上。
+///
+/// 成功过的 origin（本进程成功过，或磁盘上的 last_good）仍走自适应预算 ——
+/// 它就是那条「慢但能用」的线路，不能用短预算把它误杀（W115 的教训）。
+pub fn probe_budget_for(origin: &str) -> Duration {
+    if crate::line_health::ever_succeeded(origin) {
+        return request_budget_for(origin);
+    }
+    log_probe_budget(origin);
+    Duration::from_millis(PROBE_NEVER_BUDGET_MS)
 }
 
 /// 日志里的 `cmd=`：与前端 invoke 的命令名对齐（真机取证时要能一眼对上代码）。
@@ -1715,7 +1762,7 @@ pub async fn edge(
     body: Option<Value>,
     token: Option<&str>,
 ) -> Result<Value, String> {
-    edge_inner(origin, method, path, body, token, true, None).await
+    edge_inner(origin, method, path, body, token, true, None, false).await
 }
 
 /// 带「单次请求预算」的 [`edge`]（3.0.22 首屏首枪用）。
@@ -1732,10 +1779,13 @@ pub async fn edge_with_budget(
     token: Option<&str>,
     budget_ms: Option<u64>,
 ) -> Result<Value, String> {
-    edge_inner(origin, method, path, body, token, true, budget_ms).await
+    edge_inner(origin, method, path, body, token, true, budget_ms, false).await
 }
 
 /// 单次探测用边缘信封：不做 3 次重试与退避等待，避免死线路拖慢自动选线。
+///
+/// 3.0.22-c：**内容**路径用（首页 hero 补全等），预算走 [`request_budget_for`]。
+/// 探活不要用它 —— 探活用 [`edge_probe`]，从没成功过的 origin 只给 1.5 秒。
 pub async fn edge_once(
     origin: &str,
     method: &str,
@@ -1743,7 +1793,20 @@ pub async fn edge_once(
     body: Option<Value>,
     token: Option<&str>,
 ) -> Result<Value, String> {
-    edge_inner(origin, method, path, body, token, false, None).await
+    edge_inner(origin, method, path, body, token, false, None, false).await
+}
+
+/// 探活专用边缘信封（3.0.22-c）：与 [`edge_once`] 一样不重试，但预算走
+/// [`probe_budget_for`] —— 从没成功过的 origin 固定 1.2–1.5 秒快速判死，
+/// 成功过的（含磁盘 last_good）仍用自适应 3–6 秒，不误杀「慢但能用」的那条。
+pub async fn edge_probe(
+    origin: &str,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    token: Option<&str>,
+) -> Result<Value, String> {
+    edge_inner(origin, method, path, body, token, false, None, true).await
 }
 
 async fn edge_inner(
@@ -1754,11 +1817,12 @@ async fn edge_inner(
     token: Option<&str>,
     allow_retry: bool,
     budget_ms: Option<u64>,
+    probe: bool,
 ) -> Result<Value, String> {
     /* 一行 `[net] req …` 在这里收口：所有出口（信封 / 直连 / 登录策略拒绝）都过它，
        真机上就能把「这次到底走了哪条路、花了多久」一次看清。 */
     let started = Instant::now();
-    let (result, via) = edge_route(origin, method, path, body, token, allow_retry, budget_ms).await;
+    let (result, via) = edge_route(origin, method, path, body, token, allow_retry, budget_ms, probe).await;
     let elapsed_ms = started.elapsed().as_millis() as u64;
     /* 3.0.22-b：用「成功请求的真实耗时」当 RTT 样本，首屏预算按它自适应
        （见 first_connect_ms）。失败的耗时（被墙线路 0.09–0.15s 的 refused）不能进样本。 */
@@ -1777,6 +1841,7 @@ async fn edge_route(
     token: Option<&str>,
     allow_retry: bool,
     budget_ms: Option<u64>,
+    probe: bool,
 ) -> (Result<Value, String>, &'static str) {
     let cur = match normalize_base(origin) {
         Some(cur) => cur,
@@ -1846,6 +1911,9 @@ async fn edge_route(
         /* 3.0.22：首屏首枪自带预算（真机 1.5s 就够露馅），且只跟「全局预算」取小 —— 不会因为
            全局开关被放开就退回 12 秒。下界 300ms 防止调用方传 0 把请求直接掐死。 */
         Some(ms) => request_budget_for(&cur).min(Duration::from_millis(ms.clamp(300, 30_000))),
+        /* 3.0.22-c：探活的预算是单独一条通道 —— 从没成功过的 origin 只给 1.5 秒，
+           不然死族会按 3–6 秒把并发槽占满（见 probe_budget_for）。 */
+        None if probe => probe_budget_for(&cur),
         None => request_budget_for(&cur),
     };
     let value = match tokio::time::timeout(budget, with_retry(can_retry, || {
@@ -2310,6 +2378,46 @@ mod tests {
         assert_eq!(first_connect_for(2_100), 4_200, "2 × RTT 落区间内时按 RTT 走");
         assert_eq!(first_connect_for(3_050), 6_000, "3.05s 的线路 → 封顶 6s");
         assert_eq!(first_connect_for(60_000), 6_000, "再慢也不许超过上限");
+    }
+
+    /* 3.0.22-c：探活预算与内容预算分开。
+       从没成功过的 origin 探活只给 1.2–1.5s（快速判死），成功过的（含磁盘 last_good）
+       仍走自适应 3–6s —— 不能把「慢但能用」的那条一起误杀（W115 的教训）。 */
+    #[test]
+    fn probe_budget_stays_short_for_never_succeeded_origins() {
+        let _guard = crate::line_health::test_state_lock();
+        let dir = std::env::temp_dir().join(format!("hguox-probe-budget-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        bind_base(&dir);
+        crate::line_health::bind(&dir);
+
+        let dead = "https://never.example.invalid";
+        let good = "https://thu.wsaditmwl.cc";
+        crate::line_health::note_success(good);
+
+        /* 冷启动期：内容请求按自适应走（≥3s），探活对从没成功过的只给 1.2–1.5s */
+        set_boot_budget(4_500);
+        let probe_dead = probe_budget_for(dead);
+        assert!(probe_dead <= Duration::from_millis(1_500), "死族探活必须 ≤1.5s，实际 {probe_dead:?}");
+        assert!(probe_dead >= Duration::from_millis(1_200), "死族探活预算不低于 1.2s，实际 {probe_dead:?}");
+        assert!(
+            request_budget_for(dead) >= Duration::from_millis(3_000),
+            "内容请求仍是自适应 3–6s，实际 {:?}",
+            request_budget_for(dead)
+        );
+        assert!(
+            probe_budget_for(good) >= Duration::from_millis(3_000),
+            "成功过的 origin 不许被短预算误杀"
+        );
+
+        /* 内容出现后（boot 预算放开）：内容请求回到 12s，探活仍是短预算快速判死 */
+        set_boot_budget(0);
+        assert_eq!(request_budget_for(dead), Duration::from_millis(NORMAL_BUDGET_MS));
+        assert!(
+            probe_budget_for(dead) <= Duration::from_millis(1_500),
+            "内容出现后探活仍然是 1.2–1.5s 快速判死"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /* 移动最大值：慢样本要留得住，网络变快后要能降回来（历史值每次衰减 25%）。 */
