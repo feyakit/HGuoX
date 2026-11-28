@@ -99,6 +99,18 @@ pub fn probe_budget(ms: u64, reason: &str) {
     ));
 }
 
+/// 首屏首枪的落点（3.0.22-c 第三刀）：`[net] first origin=thu.wsaditmwl.cc reason=prefer-good`。
+///
+/// `reason` 只有两种：`prefer-good`（改道到已知可用候选）/ `only-candidate`（没有候选，
+/// 只能打主域，此时首枪只给 1.5s）。真机复测就看这一行决定「首枪到底打在哪」。
+pub fn first_origin(host: &str, reason: &str) {
+    net(&format!(
+        "[net] first origin={} reason={}",
+        clean(host, "-"),
+        clean(reason, "-")
+    ));
+}
+
 /// 这一轮探测真正发出去了几条：`[net] probe used=6/10`（3.0.22-b）。
 pub fn probe_used(used: usize, total: usize) {
     net(&format!("[net] probe used={used}/{total}"));

@@ -232,6 +232,41 @@ pub fn is_verified_candidate(origin: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// 首屏首枪可以改道去的「已知可用候选」（3.0.22-c 第三刀）。
+///
+/// 真机根因（`v3022b/n2.log`）：首屏第一条 `api_feed` 打在黑洞主域上等满 3000ms，
+/// 而内置种子 `thu.wsaditmwl.cc` 的探活只要 1.58s。顺序：
+///   ① 本进程探活成功过的 origin（`VERIFIED`）；
+///   ② 24 小时内成功过的 `last_good`；
+///   ③ 内置种子（按表序，跳过拒绝表 / 黑名单 / 本次已经试过的）。
+///
+/// 全部候选都不可用时返回 `None` —— 调用方这时才让首枪打主域（并给 1.5s 短预算）。
+/// 不授予任何凭据信任：改道只是「游客请求换一条能通的线」，`trusted_auth_origin` 不看这里。
+pub fn first_shot_candidate(exclude: &[String]) -> Option<String> {
+    let usable = |origin: &str| {
+        !is_fixed(origin)
+            && !crate::line_health::blacklisted(origin)
+            && !crate::line_health::blocked(origin)
+            && !exclude.iter().any(|tried| tried.as_str() == origin)
+    };
+    let verified = VERIFIED
+        .read()
+        .map(|known| known.clone())
+        .unwrap_or_default();
+    if let Some(origin) = verified.into_iter().find(|origin| usable(origin)) {
+        return Some(origin);
+    }
+    if let Some(last) = crate::line_health::last_good_info().filter(|last| last.fresh()) {
+        if usable(&last.origin) {
+            return Some(last.origin);
+        }
+    }
+    SEED_MIRRORS
+        .iter()
+        .map(|origin| origin.to_string())
+        .find(|origin| usable(origin))
+}
+
 #[cfg(test)]
 fn clear_verified() {
     VERIFIED.write().unwrap_or_else(|error| error.into_inner()).clear();
@@ -2035,6 +2070,46 @@ mod tests {
         assert!(ProbeGate::process().slot(false, None).await.is_none(), "用尽之后一条都不再发");
         reset_process_probe_budget();
         assert_eq!(ProbeGate::process().left(), PROBE_BUDGET, "复位后预算回到满额");
+    }
+
+    /* 3.0.22-c 第三刀：首枪候选顺序 —— 探活成功过的优先，其次 last_good，最后内置种子；
+       拒绝表 / 本次已经试过的候选不参与。真机 n2 靠的就是「种子能当首枪」。 */
+    #[test]
+    fn first_shot_candidate_prefers_verified_then_seed() {
+        let _guard = crate::line_health::test_state_lock();
+        let dir = std::env::temp_dir().join(format!("hguox-first-shot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        bind(&dir);
+        crate::line_health::bind(&dir);
+        clear_verified();
+
+        /* 没有任何已验证候选：落到内置种子 */
+        let first = first_shot_candidate(&[]).expect("内置种子必须能当首枪候选");
+        assert!(SEED_MIRRORS.contains(&first.as_str()), "应当是内置种子，实际 {first}");
+        assert!(!is_fixed(&first), "主域不能当首枪候选");
+
+        /* 本进程探活成功过的排在种子前面 */
+        let verified = "https://probe-ok.example.cc";
+        remember_verified(verified);
+        assert_eq!(first_shot_candidate(&[]).as_deref(), Some(verified));
+
+        /* 本次已经试过并失败的候选要跳过 */
+        assert_ne!(
+            first_shot_candidate(&[verified.to_string()]).as_deref(),
+            Some(verified),
+            "刚失败的候选不能再占首枪"
+        );
+
+        /* 拒绝表里的候选跳过 */
+        crate::line_health::deny(verified, "refused");
+        assert_ne!(
+            first_shot_candidate(&[]).as_deref(),
+            Some(verified),
+            "拒绝表里的候选不能当首枪"
+        );
+
+        clear_verified();
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// 3.0.22-c 改法二（a）：通用槽被死族占满时，种子 / last-good 仍必须能上场。

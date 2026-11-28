@@ -1680,6 +1680,148 @@ pub fn probe_budget_for(origin: &str) -> Duration {
     Duration::from_millis(PROBE_NEVER_BUDGET_MS)
 }
 
+/* ── 首屏首枪的落点（3.0.22-c 第三刀） ─────────────────────
+ *
+ * 真机（`v3022b/n2.log`）：首屏第一条 `api_feed` 打在被墙的固定主域上，**等满 3000ms**
+ * 才轮到换线；而同一时间内置种子的探活只要 1.4–2.0s 就能给出可用线路。
+ * 前两刀（探活短预算 + 保留并发槽）把「死族占槽、种子排队」修掉之后，剩下的 3 秒
+ * 就全花在这个首枪上，所以第三刀把它挪开：
+ *   ① 首枪优先打到**已知可用候选**（探活成功过的 origin → 新鲜 last_good → 内置种子）；
+ *   ② 没有候选时才打主域，且首枪只给 1.5s（不吃自适应 3–6s）。
+ * 只在冷启动期（`net_boot_budget != 0`）、请求的是**固定主域**、且主域**从没成功过**时生效。
+ */
+
+/// 首屏首枪的落点决策结果（纯函数 [`first_shot_decision`] 的返回）。
+#[derive(Debug, PartialEq, Eq)]
+enum FirstShot {
+    /// 不动：不是主域 / 主域成功过 / 不是首枪。
+    Keep,
+    /// 改道到这条候选。
+    Redirect(String),
+    /// 没有候选，只能打主域（首枪给短预算）。
+    OnlyCandidate,
+}
+
+/// 首屏首枪怎么打（纯函数，单测钉住这条决策）。
+fn first_shot_decision(
+    main_requested: bool,
+    main_known: bool,
+    candidate: Option<String>,
+) -> FirstShot {
+    if !main_requested || main_known {
+        return FirstShot::Keep;
+    }
+    match candidate {
+        Some(candidate) => FirstShot::Redirect(candidate),
+        None => FirstShot::OnlyCandidate,
+    }
+}
+
+/// 已经试过并失败的「首枪候选」：别再拿同一条去浪费首屏时间。
+static FIRST_SHOT_TRIED: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
+/// 上次打过的 `[net] first origin=…` 决策（只在变化时写一行）。
+static LOGGED_FIRST_ORIGIN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn first_shot_tried() -> Vec<String> {
+    match FIRST_SHOT_TRIED.lock() {
+        Ok(slot) => slot.clone().unwrap_or_default(),
+        Err(poisoned) => poisoned.into_inner().clone().unwrap_or_default(),
+    }
+}
+
+fn remember_first_shot_failed(origin: &str) {
+    let mut slot = match FIRST_SHOT_TRIED.lock() {
+        Ok(slot) => slot,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let tried = slot.get_or_insert_with(Vec::new);
+    if tried.len() < 16 && !tried.iter().any(|value| value == origin) {
+        tried.push(origin.to_string());
+    }
+}
+
+fn log_first_origin(origin: &str, reason: &str) {
+    let host = url::Url::parse(origin)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_else(|| origin.trim_start_matches("https://").to_string());
+    let key = format!("{host}|{reason}");
+    let changed = {
+        let mut slot = match LOGGED_FIRST_ORIGIN.lock() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if slot.as_deref() == Some(key.as_str()) {
+            false
+        } else {
+            *slot = Some(key);
+            true
+        }
+    };
+    if changed {
+        crate::netlog::first_origin(&host, reason);
+    }
+}
+
+/// 首枪只能打主域时的短预算判定：冷启动期 + 固定主域 + 主域从没成功过。
+fn first_shot_short_budget(origin: &str) -> bool {
+    boot_budget_ms() != 0
+        && normalize_base(origin).as_deref() == Some(DEFAULT_BASE)
+        && !crate::line_health::ever_succeeded(origin)
+}
+
+/// 首枪打哪：返回这次请求真正要用的 origin（多数情况就是原样）。
+///
+/// `guest_get` = 无 body、无 token 的 GET —— 只有这种请求能改道：带 token 的请求
+/// 走主域是为了凭据信任（`trusted_auth_origin` 不认镜像），POST 则可能是登录/注册写入。
+fn first_shot_target(
+    origin: &str,
+    probe: bool,
+    budget_ms: Option<u64>,
+    guest_get: bool,
+) -> String {
+    /* 只认「游客 GET + 冷启动期 + 固定主域 + 主域从没成功过」这一种情况；
+       探活、首屏首枪自带预算的调用、以及已经切到候选之后，全部原样放行。 */
+    let eligible = guest_get && !probe && budget_ms.is_none() && first_shot_short_budget(origin);
+    if !eligible {
+        return origin.to_string();
+    }
+    /* 首枪最多试两条候选：都挂了就老老实实打主域（1.5s 短预算），别把首屏耗在换线上。 */
+    let candidate = if first_shot_tried().len() >= 2 {
+        None
+    } else {
+        crate::lines::first_shot_candidate(&first_shot_tried())
+    };
+    match first_shot_decision(true, false, candidate) {
+        FirstShot::Keep => origin.to_string(),
+        FirstShot::Redirect(candidate) => {
+            log_first_origin(&candidate, "prefer-good");
+            candidate
+        }
+        FirstShot::OnlyCandidate => {
+            log_first_origin(origin, "only-candidate");
+            origin.to_string()
+        }
+    }
+}
+
+/// 首枪改道成功后把它认成当前线路（后续请求与自动选线都跟着走这条路）。
+fn adopt_first_shot(origin: &str, target: &str) {
+    if target == origin {
+        return;
+    }
+    crate::line_health::note_success(target);
+    crate::lines::remember_verified(target);
+    if let Err(error) = set_base(target) {
+        crate::netlog::net(&format!(
+            "[net] first adopt failed: {}",
+            error.replace('\n', " ")
+        ));
+    } else {
+        crate::netlog::switched(&crate::netlog::host_of_str(target), "first-shot");
+    }
+}
+
 /// 日志里的 `cmd=`：与前端 invoke 的命令名对齐（真机取证时要能一眼对上代码）。
 /// 认不出的路径记 `other`；查询串不参与判断也不进日志（搜索词等隐私字段不外泄）。
 fn cmd_label(method: &str, path: &str) -> &'static str {
@@ -1822,14 +1964,20 @@ async fn edge_inner(
     /* 一行 `[net] req …` 在这里收口：所有出口（信封 / 直连 / 登录策略拒绝）都过它，
        真机上就能把「这次到底走了哪条路、花了多久」一次看清。 */
     let started = Instant::now();
-    let (result, via) = edge_route(origin, method, path, body, token, allow_retry, budget_ms, probe).await;
+    /* 3.0.22-c 第三刀：首屏首枪优先打到已知可用候选上（主域只在没有候选时才上）。 */
+    let guest_get = token.is_none() && body.is_none() && method.eq_ignore_ascii_case("GET");
+    let target = first_shot_target(origin, probe, budget_ms, guest_get);
+    let (result, via) = edge_route(&target, method, path, body, token, allow_retry, budget_ms, probe).await;
     let elapsed_ms = started.elapsed().as_millis() as u64;
     /* 3.0.22-b：用「成功请求的真实耗时」当 RTT 样本，首屏预算按它自适应
        （见 first_connect_ms）。失败的耗时（被墙线路 0.09–0.15s 的 refused）不能进样本。 */
     if result.is_ok() {
         note_observed_rtt(elapsed_ms);
+        adopt_first_shot(origin, &target);
+    } else if target != origin {
+        remember_first_shot_failed(&target);
     }
-    log_net_req(origin, method, path, via, elapsed_ms as u128, &result);
+    log_net_req(&target, method, path, via, elapsed_ms as u128, &result);
     result
 }
 
@@ -1914,6 +2062,9 @@ async fn edge_route(
         /* 3.0.22-c：探活的预算是单独一条通道 —— 从没成功过的 origin 只给 1.5 秒，
            不然死族会按 3–6 秒把并发槽占满（见 probe_budget_for）。 */
         None if probe => probe_budget_for(&cur),
+        /* 3.0.22-c 第三刀：首枪只能打「从没成功过的固定主域」时也只给 1.5 秒 ——
+           主域是黑洞就不该按自适应 3–6 秒白等（前面还有改道这一层兜着）。 */
+        None if first_shot_short_budget(&cur) => Duration::from_millis(PROBE_NEVER_BUDGET_MS),
         None => request_budget_for(&cur),
     };
     let value = match tokio::time::timeout(budget, with_retry(can_retry, || {
@@ -2418,6 +2569,32 @@ mod tests {
             "内容出现后探活仍然是 1.2–1.5s 快速判死"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /* 3.0.22-c 第三刀：首枪决策 —— 主域从没成功过时优先打候选，没候选才打主域。 */
+    #[test]
+    fn first_shot_prefers_a_good_candidate_over_the_main_domain() {
+        let seed = "https://thu.wsaditmwl.cc";
+        assert_eq!(
+            first_shot_decision(false, false, Some(seed.to_string())),
+            FirstShot::Keep,
+            "不是固定主域就别改道"
+        );
+        assert_eq!(
+            first_shot_decision(true, true, Some(seed.to_string())),
+            FirstShot::Keep,
+            "主域成功过就别改道（它自己就是好线路）"
+        );
+        assert_eq!(
+            first_shot_decision(true, false, Some(seed.to_string())),
+            FirstShot::Redirect(seed.to_string()),
+            "主域从没成功过 + 有候选 → 改道"
+        );
+        assert_eq!(
+            first_shot_decision(true, false, None),
+            FirstShot::OnlyCandidate,
+            "一条候选都没有时才让主域当首枪"
+        );
     }
 
     /* 移动最大值：慢样本要留得住，网络变快后要能降回来（历史值每次衰减 25%）。 */
