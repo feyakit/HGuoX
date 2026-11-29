@@ -34,16 +34,41 @@ const AUTO_PROBE_PATH: &str = "/api/videos?page=1&size=1";
 /// 一次成功要 1.5–3s，所以预算放宽到 8 秒（内含最多 3 次尝试）。
 const AUTO_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const AUTO_MIRROR_MAX: usize = 10;
+/// 探测总预算里**每个域名族**最多占几条（3.0.22-b）。
+///
+/// 真机事故（小米九 / 2026-11-28 / W115，b1/b2 轮到）：发布页推的新族
+/// `*.qxeylvrkf.cc` 有 8 个随机子域、**整族不可用**（92–156ms 就 refused），
+/// 8 条预算被它一次吃光，真正能用的 `*.wsaditmwl.cc` 一条都没被探到 ——
+/// 不清数据的常规启动从 1.577s 退化到 8.03 / 17.41s，第三轮直接没内容。
+/// 所以候选按族封顶：一族只花 2 条，剩下的留给别的族。
+const PROBE_PER_FAMILY: usize = 2;
 /// 3.0.21：一次选线/换线的**探测总预算**（按「探测请求条数」算，不是按 origin 算）。
 ///
 /// 真机证据（小米九，被墙网络）：一次冷启动里有 **47–108 条 `cmd=probe`** ——
 /// 10 条候选 × 最多 3 次重试 + 9 条种子 + 主域，全都在白撞。目标是 ≤ 8 条：
 /// 主域 2 + 镜像 4 + 兜底种子 2 就够判断「这一轮谁能用」了，因为 SETTLE_GRACE
 /// 拿到第一个成功就收工。
-const PROBE_BUDGET: usize = 8;
+///
+/// 3.0.22-b 提到 10：加了「每族 ≤2 条」之后，单靠 8 条遇到「一族 2 条 + 种子 2 条
+/// 全灭」时仍然探不到第 3 个族；10 条仍是个位数、仍远低于曾经的 22–39 条。
+const PROBE_BUDGET: usize = 10;
+/// 3.0.22：**整个进程**（一次冷启动）允许多少条自动探活。
+///
+/// 3.0.21 把 8 条当成「一次选线的预算」，但一次冷启动里会自动选线好几次
+/// （boot 的 `line_auto` + 每次硬错误的 `line_failover` + 首屏 1s/3s/7s 重试），
+/// 每建一次 gate 就又拿满 8 条 —— 真机 5 秒内发出 24 条 probe（17 个 origin）。
+/// 现在这条预算挂在全进程上，用尽即停，并且打一行 `[net] probe budget exhausted n=10/10`。
+const PROCESS_PROBE_BUDGET: usize = PROBE_BUDGET;
 /// 探测并发上限（个位数）。被墙网络里 4 条并发足够在 2–4 秒内出结果，
 /// 又不会像以前那样一次把 40+ 条请求塞进连接池排队。
 const PROBE_CONCURRENCY: usize = 4;
+/// 3.0.22-c：4 个槽里**永久保留 1 个**给「种子 / last-good」探活。
+///
+/// 真机根因（小米九 / c6768be）：死族把 4 条槽全占了，可用族的探活只能排队。
+/// 种子与 last-good 是「最可能能用的那几条」，它们必须随时能上场。
+const PROBE_RESERVED_SLOTS: usize = 1;
+/// 3.0.22-c：从没成功过的族，同一时刻只放 1 条探活（死族并发上限）。
+const PROBE_DEAD_FAMILY_LIMIT: usize = 1;
 const MIRROR_CACHE_TTL: Duration = Duration::from_secs(300);
 const MAIN_HEAD_START: Duration = Duration::from_millis(1000);
 const SETTLE_GRACE: Duration = Duration::from_millis(350);
@@ -171,6 +196,80 @@ pub fn is_cached_mirror(origin: &str) -> bool {
         .read()
         .map(|known| known.iter().any(|value| value == origin))
         .unwrap_or(false)
+}
+
+/// 本次进程里**真探活通过**的 origin（3.0.22 A5）。
+///
+/// 为什么需要第三档：内置种子（`SEED_MIRRORS`）刻意不进 `TRUSTED_MIRRORS`（凭据信任），
+/// 也不在落盘缓存里，于是 `net::apply_base` 的允许清单把它们全挡了 —— 真机上就成了
+/// 「探活明明返回 ok（thu.wsaditmwl.cc 连续 7 次 1.0–1.9s ok），换线却一次都没成，
+/// `[net] switch` 一行都没有，最后停在错误页」。
+///
+/// 这一档只是「**我们亲手从自己的候选表里探通过的地址**」，可以当线路用（游客浏览），
+/// 但**不授予凭据信任**：`trusted_auth_origin` 不看它，切过去之后
+/// `session.rebase_if_trusted` 仍为假 → 会话照样清掉，token 不会带过去。
+static VERIFIED: RwLock<Vec<String>> = RwLock::new(Vec::new());
+const VERIFIED_MAX: usize = 32;
+
+/// 探活通过（拿到健康视频列表）时登记。只在内存里，进程重启即清空。
+pub fn remember_verified(origin: &str) {
+    let Some(origin) = crate::net::normalize_base(origin) else { return };
+    let mut known = VERIFIED.write().unwrap_or_else(|error| error.into_inner());
+    if known.iter().any(|value| value == &origin) {
+        return;
+    }
+    if known.len() >= VERIFIED_MAX {
+        known.remove(0);
+    }
+    known.push(origin);
+}
+
+/// 这条 origin 是不是本次进程里探活通过的候选（可以自动切过去，但**不带凭据**）。
+pub fn is_verified_candidate(origin: &str) -> bool {
+    VERIFIED
+        .read()
+        .map(|known| known.iter().any(|value| value == origin))
+        .unwrap_or(false)
+}
+
+/// 首屏首枪可以改道去的「已知可用候选」（3.0.22-c 第三刀）。
+///
+/// 真机根因（`v3022b/n2.log`）：首屏第一条 `api_feed` 打在黑洞主域上等满 3000ms，
+/// 而内置种子 `thu.wsaditmwl.cc` 的探活只要 1.58s。顺序：
+///   ① 本进程探活成功过的 origin（`VERIFIED`）；
+///   ② 24 小时内成功过的 `last_good`；
+///   ③ 内置种子（按表序，跳过拒绝表 / 黑名单 / 本次已经试过的）。
+///
+/// 全部候选都不可用时返回 `None` —— 调用方这时才让首枪打主域（并给 1.5s 短预算）。
+/// 不授予任何凭据信任：改道只是「游客请求换一条能通的线」，`trusted_auth_origin` 不看这里。
+pub fn first_shot_candidate(exclude: &[String]) -> Option<String> {
+    let usable = |origin: &str| {
+        !is_fixed(origin)
+            && !crate::line_health::blacklisted(origin)
+            && !crate::line_health::blocked(origin)
+            && !exclude.iter().any(|tried| tried.as_str() == origin)
+    };
+    let verified = VERIFIED
+        .read()
+        .map(|known| known.clone())
+        .unwrap_or_default();
+    if let Some(origin) = verified.into_iter().find(|origin| usable(origin)) {
+        return Some(origin);
+    }
+    if let Some(last) = crate::line_health::last_good_info().filter(|last| last.fresh()) {
+        if usable(&last.origin) {
+            return Some(last.origin);
+        }
+    }
+    SEED_MIRRORS
+        .iter()
+        .map(|origin| origin.to_string())
+        .find(|origin| usable(origin))
+}
+
+#[cfg(test)]
+fn clear_verified() {
+    VERIFIED.write().unwrap_or_else(|error| error.into_inner()).clear();
 }
 
 fn remember_cached(items: &[Value]) {
@@ -825,48 +924,203 @@ impl Hit {
 }
 
 async fn probe_hit(tier: &'static str, raw: &str) -> Hit {
-    probe_hit_with(tier, raw, AUTO_PROBE_TIMEOUT, &ProbeGate::new(MIRROR_MAX.max(PROBE_BUDGET))).await
+    probe_hit_with(tier, raw, AUTO_PROBE_TIMEOUT, &ProbeGate::process()).await
 }
 
-/// 探测预算 + 并发闸门（3.0.21 A 节）。
+/// 探测预算 + 并发闸门（3.0.21 A 节，3.0.22 改成**按进程**计）。
 ///
 /// 以前每条候选自己重试 3 次，一次冷启动能刷出 47–108 条 `cmd=probe`；被墙网络里
-/// 这些请求全是白撞，还把首屏挤在后面。现在**一次选线共用一张预算**（默认 8 条），
-/// 并且并发不超过 `PROBE_CONCURRENCY`：预算用尽 / 拿不到并发槽的候选直接放弃，
-/// 但已经有一个成功的就照旧立刻收工（`SETTLE_GRACE`）。
+/// 这些请求全是白撞，还把首屏挤在后面。
+///
+/// 3.0.21 的「一次选线共用一张预算（8 条）」**不够**：真机（小米九 / 2026-11-28）
+/// 一次冷启动里 `line_auto` + `line_failover` + 首屏 1s/3s/7s 重试会各建一张 gate，
+/// 5 秒内就发出 24 条探测（17 个不同 origin）。所以现在自动选线一律用
+/// [`ProbeGate::process`]：**整个进程共享 8 条预算、共享 4 个并发槽**，用尽就停，
+/// 并打一行 `[net] probe budget exhausted n=8`。
+/// 手动测速（设置页「测速」）是用户显式点的，仍用 [`ProbeGate::new`] 自带预算。
 #[derive(Clone)]
 struct ProbeGate {
-    left: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    sem: std::sync::Arc<tokio::sync::Semaphore>,
+    /// `None` = 用全进程共享的那一份（自动选线）；`Some` = 自己一份（手动测速 / 单测）。
+    left: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+/// 一次探活占住的并发槽（族闸门 + 池槽位），drop 即归还。
+struct ProbeSlots {
+    _family: Option<tokio::sync::OwnedSemaphorePermit>,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// 全进程共用的探测预算（3.0.22）：一次冷启动最多 8 条自动探活。
+static PROCESS_PROBES_LEFT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(PROCESS_PROBE_BUDGET);
+/// `[net] probe budget exhausted` 只打一次（否则每条被放弃的候选都刷一行）。
+static PROBE_EXHAUSTED_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 通用并发槽（3.0.22-c）：`PROBE_CONCURRENCY` 减掉给种子 / last-good 的保留槽。
+///
+/// 真机根因（小米九 / c6768be / 清数据冷启 ×5）：4 条并发槽被死族占满（每条按
+/// 3–6 秒的自适应首枪预算挂住），可用族的探活只能排队，首屏中位 6.22s。
+/// 所以把「能用的那几条」的槽位从结构上留出来 —— 死族再多也抢不走。
+fn general_sem() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| {
+        std::sync::Arc::new(tokio::sync::Semaphore::new(
+            PROBE_CONCURRENCY - PROBE_RESERVED_SLOTS,
+        ))
+    })
+}
+
+/// 保留槽（3.0.22-c）：只给 `tier=seed` / `last-good*` 用，平时空着也不借给死族。
+fn reserved_sem() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(PROBE_RESERVED_SLOTS)))
+}
+
+/// 「从没成功过」的族共用的闸门：同族同时只放 [`PROBE_DEAD_FAMILY_LIMIT`] 条（3.0.22-c）。
+///
+/// 一族 8 个随机子域整族不可用时，以前一次能占满 4 条槽；现在一族最多 1 条，
+/// 剩下的槽位留给别的族（真机：`*.wsaditmwl.cc` / `*.hvgbwwrxd.cc` 才是能用的）。
+fn family_sem(family: &str) -> std::sync::Arc<tokio::sync::Semaphore> {
+    static MAP: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Semaphore>>>,
+    > = std::sync::OnceLock::new();
+    let map = MAP.get_or_init(Default::default);
+    let mut guard = match map.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard
+        .entry(family.to_string())
+        .or_insert_with(|| {
+            std::sync::Arc::new(tokio::sync::Semaphore::new(PROBE_DEAD_FAMILY_LIMIT))
+        })
+        .clone()
 }
 
 impl ProbeGate {
+    /// 自带预算的闸门（手动测速 / 单测）：预算只属于这一次调用。
     fn new(budget: usize) -> Self {
         Self {
-            left: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(budget.min(MIRROR_MAX + 4))),
-            sem: std::sync::Arc::new(tokio::sync::Semaphore::new(PROBE_CONCURRENCY)),
+            left: Some(std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(
+                budget.min(MIRROR_MAX + 4),
+            ))),
         }
     }
 
+    /// 全进程共享的闸门（所有自动选线路径都用它）。
+    fn process() -> Self {
+        Self { left: None }
+    }
+
+    fn left_of(&self) -> usize {
+        match &self.left {
+            Some(left) => left.load(std::sync::atomic::Ordering::Relaxed),
+            None => PROCESS_PROBES_LEFT.load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
+    /// `true` = 全进程共享的闸门（自动选线）；`false` = 自带预算（手动测速 / 单测）。
+    fn shared(&self) -> bool {
+        self.left.is_none()
+    }
+
+    /// 用掉一个名额；用光了返回 false（并保证日志只打一次）。
+    fn take_one(&self) -> bool {
+        let shared = self.left.is_none();
+        let taken = match &self.left {
+            Some(left) => try_take(left),
+            None => try_take(&PROCESS_PROBES_LEFT),
+        };
+        if !taken {
+            note_probe_exhausted(shared);
+        }
+        taken
+    }
+
     /// 拿一个探测名额（同时占一个并发槽）。预算用尽返回 None。
-    async fn slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        use std::sync::atomic::Ordering;
-        if self.left.load(Ordering::Relaxed) == 0 {
+    ///
+    /// 3.0.22-c 的三个约束都在这里：
+    ///  * `reserved`（`tier=seed` / `last-good*`）抢不到通用槽时可以落**保留槽**，
+    ///    死族只走通用槽 —— 可用族永远不会被死族排队排死；
+    ///  * `family`（从没成功过的族）先拿族闸门，同族同时只放 1 条；
+    ///  * 先抢槽、后扣预算（并发下不能先扣后排队，否则排队的一进来就把预算吃光）。
+    async fn slot(&self, reserved: bool, family: Option<String>) -> Option<ProbeSlots> {
+        if self.left_of() == 0 {
+            note_probe_exhausted(self.left.is_none());
             return None;
         }
-        let permit = self.sem.clone().acquire_owned().await.ok()?;
-        /* 抢到槽之后再扣预算：并发下不能先扣后排队，否则排队的一进来就把预算吃光 */
-        let taken = self
-            .left
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1))
-            .is_ok();
-        taken.then_some(permit)
+        let family_permit = match family {
+            Some(family) => Some(family_sem(&family).acquire_owned().await.ok()?),
+            None => None,
+        };
+        let slot = if let Ok(permit) = general_sem().clone().try_acquire_owned() {
+            permit
+        } else if reserved {
+            match reserved_sem().clone().try_acquire_owned() {
+                Ok(permit) => permit,
+                /* 保留槽也满了（另一条种子 / last-good 在飞）：老老实实排通用槽 */
+                Err(_) => general_sem().clone().acquire_owned().await.ok()?,
+            }
+        } else {
+            general_sem().clone().acquire_owned().await.ok()?
+        };
+        self.take_one().then_some(ProbeSlots {
+            _family: family_permit,
+            _slot: slot,
+        })
     }
 
     /// 剩余预算（单测用：验证「20 个并发只放行 8 个」）。
     #[cfg(test)]
     fn left(&self) -> usize {
-        self.left.load(std::sync::atomic::Ordering::Relaxed)
+        self.left_of()
+    }
+}
+
+/// 原子地扣一个名额（用光返回 false）。
+///
+/// `fetch_update` 在新版 rustc 上标了 deprecated（指 `try_update`），但 `try_update`
+/// 在旧 stable 上还不存在，CI 用哪版不确定 —— 这里显式关掉这条告警，保持与基线同一写法。
+#[allow(deprecated)]
+fn try_take(counter: &std::sync::atomic::AtomicUsize) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    counter.fetch_update(Relaxed, Relaxed, |left| left.checked_sub(1)).is_ok()
+}
+
+/// 预算用尽时打一行（全进程只打一次）：`[net] probe budget exhausted n=10/10`。
+fn note_probe_exhausted(shared: bool) {
+    if !shared {
+        return;
+    }
+    if !PROBE_EXHAUSTED_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let left = PROCESS_PROBES_LEFT.load(std::sync::atomic::Ordering::Relaxed);
+        crate::netlog::probe_budget_exhausted(PROCESS_PROBE_BUDGET.saturating_sub(left), PROCESS_PROBE_BUDGET);
+    }
+}
+
+/// 这一轮自动探活真正发出去几条（`[net] probe used=6/10`）。
+///
+/// 与 `probe budget exhausted` 的区别：即使没用尽也打一行，真机复测能直接
+/// 看出「这一轮到底花了多少条」，不用数日志。
+fn note_probe_used() {
+    let left = PROCESS_PROBES_LEFT.load(std::sync::atomic::Ordering::Relaxed);
+    crate::netlog::probe_used(PROCESS_PROBE_BUDGET.saturating_sub(left), PROCESS_PROBE_BUDGET);
+}
+
+/// 单测用：把全进程预算恢复成满额（`cargo test` 同进程跑多个用例）。
+#[cfg(test)]
+fn reset_process_probe_budget() {
+    use std::sync::atomic::Ordering;
+    PROCESS_PROBES_LEFT.store(PROCESS_PROBE_BUDGET, Ordering::Relaxed);
+    PROBE_EXHAUSTED_LOGGED.store(false, Ordering::Relaxed);
+    for (sem, total) in [
+        (general_sem(), PROBE_CONCURRENCY - PROBE_RESERVED_SLOTS),
+        (reserved_sem(), PROBE_RESERVED_SLOTS),
+    ] {
+        if let Ok(permit) = sem.clone().try_acquire_many_owned(total as u32) {
+            permit.forget();
+            sem.add_permits(total);
+        }
     }
 }
 
@@ -879,7 +1133,7 @@ fn exhausted_hit(tier: &'static str, origin: &str) -> Hit {
         reachable: false,
         ms: 0,
         status: None,
-        error: Some("探测预算已用尽（3.0.21：一次选线 ≤8 条探活）".into()),
+        error: Some("探测预算已用尽（3.0.22：一次冷启动全进程 ≤8 条探活）".into()),
     }
 }
 
@@ -913,6 +1167,18 @@ async fn probe_hit_with(tier: &'static str, raw: &str, timeout: Duration, gate: 
        所以探活在总预算内重试到成功（或预算用尽），不再单发一次定生死。
        3.0.21：重试次数受共用预算约束（见 [`ProbeGate`]），不再是无上限地 ×3。 */
     let attempts = if crate::line_health::ever_succeeded(&origin) { 3 } else { 2 };
+    /* 3.0.22-c：从没成功过的 origin 如果是一次「黑洞超时」，再试只是把并发槽再占
+       1.5 秒、把探测预算再吃掉一条 —— 直接判死，把槽让给下一个候选。
+       快失败（refused / TLS RST，0.1–0.3s）仍然重试：这类网络对握手是概率性阻断。 */
+    let retry_after_timeout = crate::line_health::ever_succeeded(&origin);
+    /* 种子与 last-good 可以落保留槽；死族（从没成功过）同族一次只放 1 条。
+       手动测速（自带预算的 gate）是用户显式点的：不受族闸门限制，也可以落保留槽。 */
+    let reserved = !gate.shared() || tier == "seed" || tier.starts_with("last-good");
+    let family = if !retry_after_timeout && gate.shared() {
+        Some(family_of(&origin))
+    } else {
+        None
+    };
     let deadline = started + timeout;
     let mut attempt = 0;
     loop {
@@ -922,13 +1188,13 @@ async fn probe_hit_with(tier: &'static str, raw: &str, timeout: Duration, gate: 
             hit.error.get_or_insert_with(|| format!("视频接口探测超时（{} 秒）", timeout.as_secs()));
             break;
         }
-        let Some(_permit) = gate.slot().await else {
-            hit.error.get_or_insert_with(|| "探测预算已用尽（3.0.21：一次选线 ≤8 条探活）".into());
+        let Some(_permit) = gate.slot(reserved, family.clone()).await else {
+            hit.error.get_or_insert_with(|| "探测预算已用尽（3.0.22：一次冷启动全进程 ≤8 条探活）".into());
             break;
         };
         match tokio::time::timeout(
             remaining,
-            crate::net::edge_once(&origin, "GET", AUTO_PROBE_PATH, None, None),
+            crate::net::edge_probe(&origin, "GET", AUTO_PROBE_PATH, None, None),
         )
         .await
         {
@@ -939,13 +1205,17 @@ async fn probe_hit_with(tier: &'static str, raw: &str, timeout: Duration, gate: 
                 if !hit.ok {
                     /* 上游停了边缘信封时，信封这条路会返回「接口已停用」；
                        虽然 net.rs 里已有自动直连兜底，探活这里再兜一层，避免因为
-                       envelope/缓存状态差异把一条真能用的镜像判死。 */
-                    match crate::net::probe_direct(&origin).await {
-                        Ok(true) => {
+                       envelope/缓存状态差异把一条真能用的镜像判死。
+                       3.0.22-c：这一发直连也要吃探活预算（以前它能绕过 deadline 挂到
+                       客户端的默认超时，死族因此把槽占得更久）。 */
+                    let direct_budget = crate::net::probe_budget_for(&origin);
+                    match tokio::time::timeout(direct_budget, crate::net::probe_direct(&origin)).await {
+                        Ok(Ok(true)) => {
                             hit.ok = true;
                         }
-                        Ok(false) => hit.error = Some("接口未返回有效视频列表数据".into()),
-                        Err(error) => hit.error = Some(error),
+                        Ok(Ok(false)) => hit.error = Some("接口未返回有效视频列表数据".into()),
+                        Ok(Err(error)) => hit.error = Some(error),
+                        Err(_) => hit.error = Some("视频接口探测超时（探活预算）".into()),
                     }
                 }
                 break;
@@ -964,6 +1234,9 @@ async fn probe_hit_with(tier: &'static str, raw: &str, timeout: Duration, gate: 
             }
             Err(_) => {
                 hit.error = Some(format!("视频接口探测超时（{} 秒）", timeout.as_secs()));
+                if !retry_after_timeout {
+                    break;
+                }
             }
         }
         if attempt >= attempts {
@@ -972,6 +1245,11 @@ async fn probe_hit_with(tier: &'static str, raw: &str, timeout: Duration, gate: 
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
     hit.ms = started.elapsed().as_millis() as u64;
+    if hit.ok {
+        /* 3.0.22 A5：探活通过的地址登记成「可用候选」——内置种子不在发布页清单里，
+           以前会被 `net::apply_base` 的允许清单挡掉（探通了也用不上）。 */
+        remember_verified(&origin);
+    }
     hit
 }
 
@@ -1021,11 +1299,58 @@ fn probe_list(candidates: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+/// 域名族 = 主机名最后两段：`thu.aqkmowihz.cc` / `pku.aqkmowihz.cc` 同族 `aqkmowihz.cc`，
+/// `huangguoai.com` 自己一族。上游按族换域名（一次换一整族随机子域），
+/// 所以「族」才是可用的判死单位。
+fn family_of(origin: &str) -> String {
+    let host = crate::netlog::host_of_str(origin);
+    let parts: Vec<&str> = host.split('.').filter(|part| !part.is_empty()).collect();
+    if parts.len() <= 2 {
+        return host;
+    }
+    parts[parts.len() - 2..].join(".")
+}
+
+/// 候选按「每族 ≤ [`PROBE_PER_FAMILY`] 条」封顶，超出的丢掉（保序，先到先得）。
+///
+/// 3.0.22-b：单一死族曾把 8 条预算一次吃光，可用族一条都没探到（见 `PROBE_PER_FAMILY`）。
+/// 被砍掉的族打一行 `[net] probe family=… keep=2 drop=6`，真机上能直接看出是哪一族在吃预算。
+fn cap_per_family(candidates: Vec<String>) -> Vec<String> {
+    cap_per_family_pairs(candidates.into_iter().map(|origin| (origin, ())).collect())
+        .into_iter()
+        .map(|(origin, ())| origin)
+        .collect()
+}
+
+/// 带 tier 的版本（换线那条路径的候选是 `(origin, tier)`）。
+fn cap_per_family_pairs<T>(items: Vec<(String, T)>) -> Vec<(String, T)> {
+    let mut kept: Vec<(String, T)> = Vec::with_capacity(items.len());
+    let mut per_family: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut dropped: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (origin, tier) in items {
+        let family = family_of(&origin);
+        let used = per_family.entry(family.clone()).or_insert(0);
+        if *used >= PROBE_PER_FAMILY {
+            *dropped.entry(family).or_insert(0) += 1;
+            continue;
+        }
+        *used += 1;
+        kept.push((origin, tier));
+    }
+    for (family, count) in dropped {
+        crate::netlog::probe_family_capped(&family, PROBE_PER_FAMILY, count);
+    }
+    kept
+}
+
 /// A display recommendation is not proof of publication. Candidates are built
 /// exclusively from the published items; the .ai landing page is never automatic.
 fn auto_candidates(items: &[Value], current: &str, trusted: impl Fn(&str) -> bool) -> Vec<String> {
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
+    /* 3.0.22-b：这里就要按「族」节流 —— 只在最后截到 `AUTO_MIRROR_MAX` 条的话，
+       一个死族的 10 个随机子域会把名额占满，别的族连候选都进不来。 */
+    let mut per_family: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let current = crate::net::normalize_base(current);
     let published: Vec<_> = items
         .iter()
@@ -1043,9 +1368,15 @@ fn auto_candidates(items: &[Value], current: &str, trusted: impl Fn(&str) -> boo
         if candidates.len() >= AUTO_MIRROR_MAX {
             break;
         }
-        if seen.insert(origin.clone()) {
-            candidates.push(origin);
+        if !seen.insert(origin.clone()) {
+            continue;
         }
+        let used = per_family.entry(family_of(&origin)).or_insert(0);
+        if *used >= PROBE_PER_FAMILY {
+            continue;
+        }
+        *used += 1;
+        candidates.push(origin);
     }
     candidates
 }
@@ -1113,7 +1444,7 @@ pub async fn auto_pick() -> Value {
             });
         }
     }
-    let gate = ProbeGate::new(PROBE_BUDGET);
+    let gate = ProbeGate::process();
     let mut carried: Vec<Hit> = Vec::new();
     if let Some(last) = crate::line_health::last_good_info().filter(|last| last.fresh()) {
         if last.origin != current && usable(&last.origin) {
@@ -1201,8 +1532,9 @@ async fn auto_pick_full(
         let candidates = auto_candidates(items, &crate::net::base(), |origin| {
             is_trusted_mirror(origin) || cached.contains(origin)
         });
-        /* 3.0.21：拒绝表里的镜像不再先撞（全都命中时退回原列表，见 probe_list）。 */
-        let candidates = probe_list(candidates);
+        /* 3.0.21：拒绝表里的镜像不再先撞（全都命中时退回原列表，见 probe_list）。
+           3.0.22-b：再按「每族 ≤2 条」封顶 —— 单一死族的 8 个随机子域不能把预算吃光。 */
+        let candidates = cap_per_family(probe_list(candidates));
         published = candidates.len();
         for origin in candidates {
             let gate = gate.clone();
@@ -1214,7 +1546,7 @@ async fn auto_pick_full(
     /* 发布页拿不到（`listing` 是 Err）或候选太少时，用内置种子兜底。
        种子同样逐条真探活，不通就不会被选中；也绝不进信任集合。 */
     if published < SEED_MIN {
-        let seeds = probe_list(SEED_MIRRORS.iter().map(|origin| origin.to_string()).collect());
+        let seeds = cap_per_family(probe_list(SEED_MIRRORS.iter().map(|origin| origin.to_string()).collect()));
         for origin in seeds {
             let gate = gate.clone();
             set.spawn(async move {
@@ -1261,6 +1593,8 @@ async fn auto_pick_full(
         }
     }
     set.abort_all();
+    /* 真机取证：这一轮自动选线实际发了几条探活（`[net] probe used=6/10`）。 */
+    note_probe_used();
 
     let mut result = pick_from_hits(&hits);
     if let Err(error) = listing {
@@ -1311,10 +1645,17 @@ pub async fn failover_excluding(excludes: &[String]) -> Value {
     /* 发布页在后台先抓起来 —— 真机上它常常是唯一还能拿到「当前族」的来源，
        和第一阶段的探活并行，省掉 5~10 秒。 */
     let published = tokio::spawn(async { mirrors().await });
-    let gate = ProbeGate::new(PROBE_BUDGET);
+    let gate = ProbeGate::process();
     let mut excluded: HashSet<String> = HashSet::new();
     for raw in excludes {
-        if let Some(origin) = crate::net::normalize_base(raw) {
+        /* 3.0.22：前端传的是 `hostOf()` 出来的**裸主机名**（`thu.x.cc`），
+           `normalize_base` 只认带 https:// 的完整 origin —— 以前这里对裸主机名一律
+           返回 None，于是「每次换一条没试过的候选」其实从没生效过：换线还是会
+           挑回刚失败的那条，白白多烧探测预算。这里补一次补全。 */
+        let candidate = raw.trim();
+        let normalized = crate::net::normalize_base(candidate)
+            .or_else(|| crate::net::normalize_base(&format!("https://{candidate}")));
+        if let Some(origin) = normalized {
             excluded.insert(origin);
         }
     }
@@ -1358,16 +1699,21 @@ pub async fn failover_excluding(excludes: &[String]) -> Value {
     }
     if let Some(listing) = load_mirrors_cache() {
         for item in listing.get("items").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]) {
-            if candidates.len() >= FAILOVER_MAX { break; }
+            /* 3.0.22-b：这里**不能**按条数提前截断 —— 同族的随机子域会先把 8 个名额占满，
+               真正能用的别的族连候选都进不来（b3 那轮就是这样卡死的）。
+               先收齐、再按族封顶、最后才截到 FAILOVER_MAX。 */
             if let Some(url) = item.get("url").and_then(Value::as_str) {
                 push(url.to_string(), "mirror", &mut candidates, &mut seen);
             }
         }
     }
     for origin in SEED_MIRRORS {
-        if candidates.len() >= FAILOVER_MAX { break; }
         push(origin.to_string(), "seed", &mut candidates, &mut seen);
     }
+    let candidates: Vec<(String, &'static str)> = cap_per_family_pairs(candidates)
+        .into_iter()
+        .take(FAILOVER_MAX)
+        .collect();
 
     let (winner, raced) = race_candidates(candidates, FAILOVER_PROBE, &gate).await;
     hits.extend(raced);
@@ -1389,11 +1735,15 @@ pub async fn failover_excluding(excludes: &[String]) -> Value {
         let items = listing.get("items").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
         let mut fresh: Vec<(String, &'static str)> = Vec::new();
         for item in items {
-            if fresh.len() >= FAILOVER_MAX { break; }
             if let Some(url) = item.get("url").and_then(Value::as_str) {
                 push(url.to_string(), "published", &mut fresh, &mut seen);
             }
         }
+        /* 同样：先收齐再按族封顶（同一族 8 个随机子域不许占满名额）。 */
+        let fresh: Vec<(String, &'static str)> = cap_per_family_pairs(fresh)
+            .into_iter()
+            .take(FAILOVER_MAX)
+            .collect();
         let (winner, more) = race_candidates(fresh, FAILOVER_PROBE, &gate).await;
         hits.extend(more);
         if let Some(hit) = winner {
@@ -1429,6 +1779,57 @@ pub async fn health() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /* 3.0.22-b：域名族 = 主机名最后两段（上游按族换域名，族才是判死单位）。 */
+    #[test]
+    fn family_is_the_last_two_labels() {
+        assert_eq!(family_of("https://thu.aqkmowihz.cc"), "aqkmowihz.cc");
+        assert_eq!(family_of("https://zju.wsaditmwl.cc/api/videos"), "wsaditmwl.cc");
+        assert_eq!(family_of("https://huangguoai.com"), "huangguoai.com");
+    }
+
+    /* 3.0.22-b 真机事故：发布页推的 `*.qxeylvrkf.cc` 有 8 个随机子域且整族不可用，
+       8 条探测预算被它一次吃光，能用的 `*.wsaditmwl.cc` 一条都没被探到
+       （不清数据的冷启从 1.577s 退化到 8.03 / 17.41s，第三轮直接没内容）。 */
+    #[test]
+    fn family_cap_leaves_room_for_a_working_family() {
+        let mut candidates: Vec<String> = [
+            "thu", "pku", "zju", "nju", "fdu", "sysu", "sjtu", "xmu",
+        ]
+        .iter()
+        .map(|host| format!("https://{host}.qxeylvrkf.cc"))
+        .collect();
+        candidates.push("https://thu.wsaditmwl.cc".into());
+        candidates.push("https://pku.wsaditmwl.cc".into());
+        candidates.push("https://zju.wsaditmwl.cc".into());
+
+        let kept = cap_per_family(candidates);
+
+        assert_eq!(
+            kept.iter().filter(|origin| origin.ends_with("qxeylvrkf.cc")).count(),
+            PROBE_PER_FAMILY,
+            "死族最多只花 PROBE_PER_FAMILY 条"
+        );
+        assert!(
+            kept.iter().any(|origin| origin.ends_with("thu.wsaditmwl.cc")),
+            "可用族必须留在候选里（这正是旧实现丢掉的那条）"
+        );
+        assert_eq!(kept.len(), PROBE_PER_FAMILY * 2, "两族各留 2 条");
+    }
+
+    /* 每族上限同样作用在 `(origin, tier)` 候选上（换线路径走的是带 tier 的版本）。 */
+    #[test]
+    fn family_cap_keeps_tiers() {
+        let items: Vec<(String, &'static str)> = vec![
+            ("https://thu.qxeylvrkf.cc".into(), "mirror"),
+            ("https://pku.qxeylvrkf.cc".into(), "mirror"),
+            ("https://zju.qxeylvrkf.cc".into(), "mirror"),
+            ("https://thu.wsaditmwl.cc".into(), "seed"),
+        ];
+        let kept = cap_per_family_pairs(items);
+        assert_eq!(kept.len(), 3);
+        assert_eq!(kept.last().map(|(_, tier)| *tier), Some("seed"));
+    }
 
     fn origins(items: &[Value]) -> Vec<&str> {
         items
@@ -1605,7 +2006,7 @@ mod tests {
     }
 
 
-    /// 3.0.21 A3：一次选线的探测**条数**有上限（目标 ≤8），
+    /// 3.0.21 A3（3.0.22 扩到**按进程**）：探测**条数**有上限（目标 ≤8），
     /// 并发不超过 4 —— 以前 10 条候选 × 3 次重试 + 9 条种子能刷出 47–108 条。
     #[tokio::test]
     async fn probe_gate_caps_the_batch_at_eight_requests_and_four_at_a_time() {
@@ -1619,7 +2020,7 @@ mod tests {
             let inflight = inflight.clone();
             let peak = peak.clone();
             set.spawn(async move {
-                let Some(_permit) = gate.slot().await else { return false };
+                let Some(_permit) = gate.slot(false, None).await else { return false };
                 let now = inflight.fetch_add(1, Ordering::SeqCst) + 1;
                 peak.fetch_max(now, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1636,6 +2037,190 @@ mod tests {
         assert_eq!(granted, PROBE_BUDGET, "20 个候选并发抢，只应放行 8 条探活");
         assert_eq!(gate.left(), 0, "预算应当被扣干净");
         assert!(peak.load(Ordering::SeqCst) <= PROBE_CONCURRENCY, "并发峰值 {} 超过 {}", peak.load(Ordering::SeqCst), PROBE_CONCURRENCY);
+    }
+
+    /// 3.0.22 A4：探测预算挂在**全进程**上 —— 一次冷启动里「多次选线」共用 8 条。
+    ///
+    /// 真机证据（小米九 / 2026-11-28）：18:55:09–18:55:15 的 5 秒内 24 条 `cmd=probe`
+    /// （17 个不同 origin），因为 boot 的 line_auto、每次硬错误的 line_failover、
+    /// 首屏 1s/3s/7s 重试各自建了一张 gate，每张都拿满 8 条。
+    #[tokio::test]
+    async fn process_probe_budget_is_shared_across_batches() {
+        let _guard = crate::line_health::test_state_lock();
+        reset_process_probe_budget();
+        let first = ProbeGate::process();
+        let mut granted = 0;
+        for _ in 0..6 {
+            if first.slot(false, None).await.is_some() {
+                granted += 1;
+            }
+        }
+        assert_eq!(granted, 6, "第一轮选线先花掉 6 条");
+
+        /* 第二次选线（新的 gate，但同一次冷启动）：只剩 2 条 */
+        let second = ProbeGate::process();
+        let mut more = 0;
+        for _ in 0..6 {
+            if second.slot(false, None).await.is_some() {
+                more += 1;
+            }
+        }
+        assert_eq!(more, 2, "全进程总共只放行 8 条探活，第二次选线只剩 2 条");
+        assert_eq!(second.left(), 0, "预算扣干净");
+        assert!(ProbeGate::process().slot(false, None).await.is_none(), "用尽之后一条都不再发");
+        reset_process_probe_budget();
+        assert_eq!(ProbeGate::process().left(), PROBE_BUDGET, "复位后预算回到满额");
+    }
+
+    /* 3.0.22-c 第三刀：首枪候选顺序 —— 探活成功过的优先，其次 last_good，最后内置种子；
+       拒绝表 / 本次已经试过的候选不参与。真机 n2 靠的就是「种子能当首枪」。 */
+    #[test]
+    fn first_shot_candidate_prefers_verified_then_seed() {
+        let _guard = crate::line_health::test_state_lock();
+        let dir = std::env::temp_dir().join(format!("hguox-first-shot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        bind(&dir);
+        crate::line_health::bind(&dir);
+        clear_verified();
+
+        /* 没有任何已验证候选：落到内置种子 */
+        let first = first_shot_candidate(&[]).expect("内置种子必须能当首枪候选");
+        assert!(SEED_MIRRORS.contains(&first.as_str()), "应当是内置种子，实际 {first}");
+        assert!(!is_fixed(&first), "主域不能当首枪候选");
+
+        /* 本进程探活成功过的排在种子前面 */
+        let verified = "https://probe-ok.example.cc";
+        remember_verified(verified);
+        assert_eq!(first_shot_candidate(&[]).as_deref(), Some(verified));
+
+        /* 本次已经试过并失败的候选要跳过 */
+        assert_ne!(
+            first_shot_candidate(&[verified.to_string()]).as_deref(),
+            Some(verified),
+            "刚失败的候选不能再占首枪"
+        );
+
+        /* 拒绝表里的候选跳过 */
+        crate::line_health::deny(verified, "refused");
+        assert_ne!(
+            first_shot_candidate(&[]).as_deref(),
+            Some(verified),
+            "拒绝表里的候选不能当首枪"
+        );
+
+        clear_verified();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 3.0.22-c 改法二（a）：通用槽被死族占满时，种子 / last-good 仍必须能上场。
+    ///
+    /// 真机根因（小米九 / c6768be / 清数据冷启 ×5）：4 条并发槽被死族占满，
+    /// 可用族（`*.wsaditmwl.cc` / `*.hvgbwwrxd.cc`）的探活只能排队，首屏中位 6.22s。
+    #[tokio::test]
+    async fn seed_probe_keeps_a_reserved_slot_when_dead_families_fill_the_pool() {
+        let _guard = crate::line_health::test_state_lock();
+        reset_process_probe_budget();
+        let gate = ProbeGate::process();
+
+        /* 熟族把通用槽全占满（= 真机里死族各占一条 1.5s 起的短探活） */
+        let mut held = Vec::new();
+        for index in 0..(PROBE_CONCURRENCY - PROBE_RESERVED_SLOTS) {
+            let family = family_of(&format!("https://thu.dead{index}.example"));
+            held.push(
+                gate.slot(false, Some(family))
+                    .await
+                    .expect("通用槽还没满时应当立刻拿到"),
+            );
+        }
+
+        /* 再来一条死族：只许排队（不能抢走保留槽） */
+        let late = tokio::time::timeout(
+            Duration::from_millis(80),
+            gate.slot(false, Some(family_of("https://thu.late.example"))),
+        )
+        .await;
+        assert!(late.is_err(), "死族不许越过通用槽上限（通用槽 3 个）");
+
+        /* 种子：立刻落保留槽 */
+        let seed = tokio::time::timeout(
+            Duration::from_millis(80),
+            gate.slot(true, Some(family_of("https://thu.wsaditmwl.cc"))),
+        )
+        .await
+        .expect("种子探活不许被死族排队排死");
+        assert!(seed.is_some(), "种子必须能拿到保留槽");
+
+        drop(seed);
+        drop(held);
+        reset_process_probe_budget();
+    }
+
+    /// 3.0.22-c 改法二（b）：从没成功过的族同时只放 1 条探活。
+    ///
+    /// 一族 8 个随机子域整族不可用时（真机 `*.qxeylvrkf.cc`），以前一次能占满 4 条槽。
+    #[tokio::test]
+    async fn dead_family_probes_are_serialised_to_one_at_a_time() {
+        let _guard = crate::line_health::test_state_lock();
+        reset_process_probe_budget();
+        let gate = ProbeGate::process();
+        let family = family_of("https://thu.qxeylvrkf.cc");
+
+        let first = gate
+            .slot(false, Some(family.clone()))
+            .await
+            .expect("第一条应当拿到槽");
+        let second = tokio::time::timeout(
+            Duration::from_millis(80),
+            gate.slot(false, Some(family.clone())),
+        )
+        .await;
+        assert!(second.is_err(), "同族第二条第必须等第一条让出槽位");
+
+        drop(first);
+        let third = tokio::time::timeout(
+            Duration::from_millis(150),
+            gate.slot(false, Some(family)),
+        )
+        .await
+        .expect("第一条让出槽位后同族下一条要能继续");
+        assert!(third.is_some(), "族闸门要在 drop 之后立刻归还");
+        reset_process_probe_budget();
+    }
+
+    /// 3.0.22 A5：探活通过的内置种子可以被切成线路，但**不带凭据**。
+    ///
+    /// 真机证据（小米九 / 2026-11-28，net2–net5.log）：`thu.wsaditmwl.cc` 探活连续
+    /// 7 次 ok（1.0–1.9s），但 `[net] switch` 一行都没有 —— 它不在发布页清单/落盘缓存里，
+    /// `apply_base` 直接拒绝，于是「有可用线路却停在错误页」。
+    #[test]
+    fn verified_candidate_can_become_the_base_without_credential_trust() {
+        let _guard = crate::line_health::test_state_lock();
+        let dir = std::env::temp_dir().join(format!("hguox-verified-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::net::bind_base(&dir);
+        clear_verified();
+        let seed = "https://thu.seed.example";
+        assert!(crate::net::set_base(seed).is_err(), "没探活通过的地址不能当线路（挡住伪造 origin）");
+        remember_verified(seed);
+        assert!(crate::lines::is_verified_candidate(seed));
+        let applied = crate::net::set_base(seed).expect("探活通过的候选必须能切过去");
+        assert_eq!(applied, seed);
+        assert!(!crate::net::trusted_auth_origin(seed), "探活通过 ≠ 凭据信任：token 不会带到这条线路上");
+        /* 收尾：把 base 还回主站，别影响别的用例 */
+        let _ = crate::net::set_base(crate::net::DEFAULT_BASE);
+        clear_verified();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 「换一条没试过的候选」以前对裸主机名无效（`hostName` 不是合法 origin）。
+    #[test]
+    fn bare_hosts_in_the_exclude_list_are_understood() {
+        assert_eq!(crate::net::normalize_base("thu.example.cc"), None, "裸主机名本身不是合法 origin");
+        assert_eq!(
+            crate::net::normalize_base(&format!("https://{}", "thu.example.cc")).as_deref(),
+            Some("https://thu.example.cc"),
+            "补上 https:// 之后就能进排除集合（failover_excluding 现在这么补）"
+        );
     }
 
     /// 3.0.21 A1：拒绝表命中的镜像不再先撞；但**全被拒绝时退回原列表**，

@@ -190,6 +190,9 @@ fn apply_base(url: &str, custom: bool, manual: bool) -> Result<String, String> {
         && !crate::lines::is_fixed(&next)
         && !crate::lines::is_trusted_mirror(&next)
         && !crate::lines::is_cached_mirror(&next)
+        /* 3.0.22：本次进程里**探活通过**的候选也允许（内置种子就在这一档）。
+           只影响「能不能当线路用」，凭据信任仍只看 `trusted_auth_origin`。 */
+        && !crate::lines::is_verified_candidate(&next)
     {
         return Err("线路不在固定线路或可信发布页清单中".into());
     }
@@ -1537,12 +1540,84 @@ pub const NETWORK_ERROR_PREFIX: &str = "NET:";
 static BOOT_BUDGET_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// 平时（内容出现后）的单次逻辑请求预算。
 const NORMAL_BUDGET_MS: u64 = 12_000;
-/// 3.0.21：「首次连接」（冷启动期、还没成功过的 origin）的预算。
+/// 「首次连接」（冷启动期、还没成功过的 origin）预算的**下限 / 上限**。
 ///
-/// 真机证据（小米九 / Xiaomi_501_5G）：被墙的 huangguoai.com 是 **TLS 级 RST** ——
-/// ClientHello 之后 0.18–0.23s 就断，属于快速失败，不需要像黑洞丢包那样等满 4.5 秒。
-/// 反过来，**已经成功过的 origin 不降超时**（弱网下一条慢请求不该被误杀）。
-const FIRST_CONNECT_MS: u64 = 1_500;
+/// 3.0.21/3.0.22 这里是一个固定值 1.5s（理由是「被墙的 huangguoai.com 是 TLS 级 RST，
+/// 0.2s 就断」）。真机（小米九 / 2026-11-28 / W115）证明这个前提不成立：
+/// 被墙的主域确实快失败，但**唯一能用的线路**在 CloudFront LAX 边缘上跑，
+/// 单请求实测 0.78 / 2.10 / 3.05 秒（同族探活成功那次 1462ms）——
+/// 1.5s 固定预算把能用的线路一起误杀，B 组同一 origin 连出
+/// `ms=1501 err=timeout`、`ms=1501 err=timeout`、`ms=1340 ok`。
+///
+/// 所以改成**按实测 RTT 自适应**：`min(2 × RTT, 上限)`，下限 3s、上限 6s。
+/// 快速失败（refused / TLS RST）本来就在 0.3s 内返回，短预算对它们没意义；
+/// 需要保护的是「慢但能用」的那条线路。
+const FIRST_CONNECT_FLOOR_MS: u64 = 3_000;
+const FIRST_CONNECT_CEIL_MS: u64 = 6_000;
+/// 预算 = RTT × 这个倍数（一次完整的信封请求 ≈ 2 个 RTT 量级，留一点余量）。
+const FIRST_CONNECT_RTT_FACTOR: u64 = 2;
+
+/// **探活**对「从没成功过」的 origin 用的固定短预算（3.0.22-c，需求区间 1.2–1.5s）。
+///
+/// 真机根因（小米九 / c6768be / 清数据冷启 ×5，首屏中位 6.22s）：自适应把首枪预算
+/// 抬到 3–6 秒之后，**从没成功过的死族也吃这份长预算** —— 黑洞 origin 一次尝试挂满
+/// 3–6 秒 ×2 次重试，4 条并发槽被死族占满，真正可用的族（`*.wsaditmwl.cc` /
+/// `*.hvgbwwrxd.cc`）的探活只能排队。
+///
+/// 探活要回答的是「谁通」而不是「把内容拉回来」，死族 1.5 秒判死就够；
+/// 长预算（自适应 3–6s）只留给**内容请求**（见 [`request_budget_for`]）。
+/// 快失败（refused / TLS RST，0.1–0.3s）本来就不受这条约束影响。
+const PROBE_NEVER_BUDGET_MS: u64 = 1_500;
+
+/// 最近观察到的「成功请求耗时」（毫秒，进程内；0 = 还没有样本）。
+///
+/// 只记**成功**的请求：被墙线路的失败耗时（0.09–0.15s 的 refused）会把 RTT 估得虚低。
+/// 更新规则是「移动最大值」：新样本取 max，历史值每次衰减 25% ——
+/// 网络变快时预算能慢慢降回来，不会被历史上的一个慢样本永久钉在 6 秒。
+static OBSERVED_RTT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 上次打日志时用的生效预算（`u64::MAX` = 还没打过）：只在值变化时写一行，避免刷屏。
+static LOGGED_FIRST_BUDGET_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// 记一次成功请求的耗时（`edge_inner` 收口时调用）。
+fn note_observed_rtt(elapsed_ms: u64) {
+    let prev = OBSERVED_RTT_MS.load(Ordering::Relaxed);
+    OBSERVED_RTT_MS.store(moving_max(prev, elapsed_ms), Ordering::Relaxed);
+}
+
+/// 「移动最大值」：新样本与衰减 25% 的历史值取大（纯函数，便于钉住这条策略）。
+fn moving_max(prev: u64, sample: u64) -> u64 {
+    let decayed = prev - prev / 4;
+    sample.max(decayed).min(60_000)
+}
+
+/// 当前观察到的 RTT（毫秒；0 = 还没有成功样本）。真机取证要读它。
+pub fn observed_rtt_ms() -> u64 {
+    OBSERVED_RTT_MS.load(Ordering::Relaxed)
+}
+
+/// 「首次连接」预算的实际生效值（毫秒）：`clamp(2 × RTT, 3s, 6s)`，无样本时取 3s。
+pub fn first_connect_ms() -> u64 {
+    first_connect_for(observed_rtt_ms())
+}
+
+/// RTT → 首屏预算（纯函数，单测钉这条换算）。
+fn first_connect_for(rtt_ms: u64) -> u64 {
+    if rtt_ms == 0 {
+        return FIRST_CONNECT_FLOOR_MS;
+    }
+    rtt_ms
+        .saturating_mul(FIRST_CONNECT_RTT_FACTOR)
+        .clamp(FIRST_CONNECT_FLOOR_MS, FIRST_CONNECT_CEIL_MS)
+}
+
+/// 预算生效值变化时写一行 `[net] first budget=3000ms rtt=1462ms`（3.0.22-b）。
+fn log_first_budget(ms: u64) {
+    if LOGGED_FIRST_BUDGET_MS.swap(ms, Ordering::Relaxed) == ms {
+        return;
+    }
+    crate::netlog::first_budget(ms, observed_rtt_ms());
+}
 
 /// 冷启动首屏预算（毫秒）；传 0 表示恢复常规预算。返回设置后的值。
 pub fn set_boot_budget(ms: u64) -> u64 {
@@ -1554,18 +1629,197 @@ pub fn boot_budget_ms() -> u64 {
     BOOT_BUDGET_MS.load(Ordering::Relaxed)
 }
 
-/// 单个 origin 的预算：冷启动期对「从没成功过」的 origin 压到 1.5s，其余照旧。
+/// 单个 origin 的预算：冷启动期对「从没成功过」的 origin 压到自适应首屏预算，其余照旧。
 pub fn request_budget_for(origin: &str) -> Duration {
     let ms = boot_budget_ms();
     if ms == 0 {
         return Duration::from_millis(NORMAL_BUDGET_MS);
     }
+    let first = first_connect_ms();
     let capped = if crate::line_health::ever_succeeded(origin) {
         ms
     } else {
-        ms.min(FIRST_CONNECT_MS)
+        log_first_budget(first);
+        ms.min(first)
     };
     Duration::from_millis(capped)
+}
+
+/// 已经打过 `probe budget` 的 origin（每个 origin 每次进程只打一行，避免刷屏）。
+static LOGGED_PROBE_BUDGET: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
+    std::sync::Mutex::new(None);
+
+/// 探活「从没成功过」的 origin 时打一行：`[net] probe budget=1500 reason=never-succeeded`。
+fn log_probe_budget(origin: &str) {
+    let first = {
+        let mut slot = match LOGGED_PROBE_BUDGET.lock() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        slot.get_or_insert_with(std::collections::HashSet::new)
+            .insert(origin.to_string())
+    };
+    if first {
+        crate::netlog::probe_budget(PROBE_NEVER_BUDGET_MS, "never-succeeded");
+    }
+}
+
+/// **探活**请求的预算（3.0.22-c）：从没成功过的 origin 固定短预算快速判死。
+///
+/// 与 [`request_budget_for`]（内容请求）分开是这次修复的核心：预算自适应到 3–6 秒
+/// 保护的是「慢但能用」的线路，而死族（从没成功过的 origin）只需要确定它不通。
+/// 两者共用一个值的结果就是死族把并发槽按 3–6 秒占满，可用族排队到 6 秒以上。
+///
+/// 成功过的 origin（本进程成功过，或磁盘上的 last_good）仍走自适应预算 ——
+/// 它就是那条「慢但能用」的线路，不能用短预算把它误杀（W115 的教训）。
+pub fn probe_budget_for(origin: &str) -> Duration {
+    if crate::line_health::ever_succeeded(origin) {
+        return request_budget_for(origin);
+    }
+    log_probe_budget(origin);
+    Duration::from_millis(PROBE_NEVER_BUDGET_MS)
+}
+
+/* ── 首屏首枪的落点（3.0.22-c 第三刀） ─────────────────────
+ *
+ * 真机（`v3022b/n2.log`）：首屏第一条 `api_feed` 打在被墙的固定主域上，**等满 3000ms**
+ * 才轮到换线；而同一时间内置种子的探活只要 1.4–2.0s 就能给出可用线路。
+ * 前两刀（探活短预算 + 保留并发槽）把「死族占槽、种子排队」修掉之后，剩下的 3 秒
+ * 就全花在这个首枪上，所以第三刀把它挪开：
+ *   ① 首枪优先打到**已知可用候选**（探活成功过的 origin → 新鲜 last_good → 内置种子）；
+ *   ② 没有候选时才打主域，且首枪只给 1.5s（不吃自适应 3–6s）。
+ * 只在冷启动期（`net_boot_budget != 0`）、请求的是**固定主域**、且主域**从没成功过**时生效。
+ */
+
+/// 首屏首枪的落点决策结果（纯函数 [`first_shot_decision`] 的返回）。
+#[derive(Debug, PartialEq, Eq)]
+enum FirstShot {
+    /// 不动：不是主域 / 主域成功过 / 不是首枪。
+    Keep,
+    /// 改道到这条候选。
+    Redirect(String),
+    /// 没有候选，只能打主域（首枪给短预算）。
+    OnlyCandidate,
+}
+
+/// 首屏首枪怎么打（纯函数，单测钉住这条决策）。
+fn first_shot_decision(
+    main_requested: bool,
+    main_known: bool,
+    candidate: Option<String>,
+) -> FirstShot {
+    if !main_requested || main_known {
+        return FirstShot::Keep;
+    }
+    match candidate {
+        Some(candidate) => FirstShot::Redirect(candidate),
+        None => FirstShot::OnlyCandidate,
+    }
+}
+
+/// 已经试过并失败的「首枪候选」：别再拿同一条去浪费首屏时间。
+static FIRST_SHOT_TRIED: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
+/// 上次打过的 `[net] first origin=…` 决策（只在变化时写一行）。
+static LOGGED_FIRST_ORIGIN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn first_shot_tried() -> Vec<String> {
+    match FIRST_SHOT_TRIED.lock() {
+        Ok(slot) => slot.clone().unwrap_or_default(),
+        Err(poisoned) => poisoned.into_inner().clone().unwrap_or_default(),
+    }
+}
+
+fn remember_first_shot_failed(origin: &str) {
+    let mut slot = match FIRST_SHOT_TRIED.lock() {
+        Ok(slot) => slot,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let tried = slot.get_or_insert_with(Vec::new);
+    if tried.len() < 16 && !tried.iter().any(|value| value == origin) {
+        tried.push(origin.to_string());
+    }
+}
+
+fn log_first_origin(origin: &str, reason: &str) {
+    let host = url::Url::parse(origin)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_else(|| origin.trim_start_matches("https://").to_string());
+    let key = format!("{host}|{reason}");
+    let changed = {
+        let mut slot = match LOGGED_FIRST_ORIGIN.lock() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if slot.as_deref() == Some(key.as_str()) {
+            false
+        } else {
+            *slot = Some(key);
+            true
+        }
+    };
+    if changed {
+        crate::netlog::first_origin(&host, reason);
+    }
+}
+
+/// 首枪只能打主域时的短预算判定：冷启动期 + 固定主域 + 主域从没成功过。
+fn first_shot_short_budget(origin: &str) -> bool {
+    boot_budget_ms() != 0
+        && normalize_base(origin).as_deref() == Some(DEFAULT_BASE)
+        && !crate::line_health::ever_succeeded(origin)
+}
+
+/// 首枪打哪：返回这次请求真正要用的 origin（多数情况就是原样）。
+///
+/// `guest_get` = 无 body、无 token 的 GET —— 只有这种请求能改道：带 token 的请求
+/// 走主域是为了凭据信任（`trusted_auth_origin` 不认镜像），POST 则可能是登录/注册写入。
+fn first_shot_target(
+    origin: &str,
+    probe: bool,
+    budget_ms: Option<u64>,
+    guest_get: bool,
+) -> String {
+    /* 只认「游客 GET + 冷启动期 + 固定主域 + 主域从没成功过」这一种情况；
+       探活、首屏首枪自带预算的调用、以及已经切到候选之后，全部原样放行。 */
+    let eligible = guest_get && !probe && budget_ms.is_none() && first_shot_short_budget(origin);
+    if !eligible {
+        return origin.to_string();
+    }
+    /* 首枪最多试两条候选：都挂了就老老实实打主域（1.5s 短预算），别把首屏耗在换线上。 */
+    let candidate = if first_shot_tried().len() >= 2 {
+        None
+    } else {
+        crate::lines::first_shot_candidate(&first_shot_tried())
+    };
+    match first_shot_decision(true, false, candidate) {
+        FirstShot::Keep => origin.to_string(),
+        FirstShot::Redirect(candidate) => {
+            log_first_origin(&candidate, "prefer-good");
+            candidate
+        }
+        FirstShot::OnlyCandidate => {
+            log_first_origin(origin, "only-candidate");
+            origin.to_string()
+        }
+    }
+}
+
+/// 首枪改道成功后把它认成当前线路（后续请求与自动选线都跟着走这条路）。
+fn adopt_first_shot(origin: &str, target: &str) {
+    if target == origin {
+        return;
+    }
+    crate::line_health::note_success(target);
+    crate::lines::remember_verified(target);
+    if let Err(error) = set_base(target) {
+        crate::netlog::net(&format!(
+            "[net] first adopt failed: {}",
+            error.replace('\n', " ")
+        ));
+    } else {
+        crate::netlog::switched(&crate::netlog::host_of_str(target), "first-shot");
+    }
 }
 
 /// 日志里的 `cmd=`：与前端 invoke 的命令名对齐（真机取证时要能一眼对上代码）。
@@ -1650,10 +1904,30 @@ pub async fn edge(
     body: Option<Value>,
     token: Option<&str>,
 ) -> Result<Value, String> {
-    edge_inner(origin, method, path, body, token, true).await
+    edge_inner(origin, method, path, body, token, true, None, false).await
+}
+
+/// 带「单次请求预算」的 [`edge`]（3.0.22 首屏首枪用）。
+///
+/// 为什么需要显式传：冷启动的短预算（`net_boot_budget`）是**进程级开关**，
+/// 首屏一旦失败重试超过 20 秒兜底就自动放开回 12 秒；真机日志里 `api_feed` 就是这么
+/// 在 46 秒处又等满 `ms=12001 err=timeout` 的。首屏第一个请求必须自带预算，
+/// 「谁来释放全局开关」都不影响它。
+pub async fn edge_with_budget(
+    origin: &str,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    token: Option<&str>,
+    budget_ms: Option<u64>,
+) -> Result<Value, String> {
+    edge_inner(origin, method, path, body, token, true, budget_ms, false).await
 }
 
 /// 单次探测用边缘信封：不做 3 次重试与退避等待，避免死线路拖慢自动选线。
+///
+/// 3.0.22-c：**内容**路径用（首页 hero 补全等），预算走 [`request_budget_for`]。
+/// 探活不要用它 —— 探活用 [`edge_probe`]，从没成功过的 origin 只给 1.5 秒。
 pub async fn edge_once(
     origin: &str,
     method: &str,
@@ -1661,7 +1935,20 @@ pub async fn edge_once(
     body: Option<Value>,
     token: Option<&str>,
 ) -> Result<Value, String> {
-    edge_inner(origin, method, path, body, token, false).await
+    edge_inner(origin, method, path, body, token, false, None, false).await
+}
+
+/// 探活专用边缘信封（3.0.22-c）：与 [`edge_once`] 一样不重试，但预算走
+/// [`probe_budget_for`] —— 从没成功过的 origin 固定 1.2–1.5 秒快速判死，
+/// 成功过的（含磁盘 last_good）仍用自适应 3–6 秒，不误杀「慢但能用」的那条。
+pub async fn edge_probe(
+    origin: &str,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    token: Option<&str>,
+) -> Result<Value, String> {
+    edge_inner(origin, method, path, body, token, false, None, true).await
 }
 
 async fn edge_inner(
@@ -1671,12 +1958,26 @@ async fn edge_inner(
     body: Option<Value>,
     token: Option<&str>,
     allow_retry: bool,
+    budget_ms: Option<u64>,
+    probe: bool,
 ) -> Result<Value, String> {
     /* 一行 `[net] req …` 在这里收口：所有出口（信封 / 直连 / 登录策略拒绝）都过它，
        真机上就能把「这次到底走了哪条路、花了多久」一次看清。 */
     let started = Instant::now();
-    let (result, via) = edge_route(origin, method, path, body, token, allow_retry).await;
-    log_net_req(origin, method, path, via, started.elapsed().as_millis(), &result);
+    /* 3.0.22-c 第三刀：首屏首枪优先打到已知可用候选上（主域只在没有候选时才上）。 */
+    let guest_get = token.is_none() && body.is_none() && method.eq_ignore_ascii_case("GET");
+    let target = first_shot_target(origin, probe, budget_ms, guest_get);
+    let (result, via) = edge_route(&target, method, path, body, token, allow_retry, budget_ms, probe).await;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    /* 3.0.22-b：用「成功请求的真实耗时」当 RTT 样本，首屏预算按它自适应
+       （见 first_connect_ms）。失败的耗时（被墙线路 0.09–0.15s 的 refused）不能进样本。 */
+    if result.is_ok() {
+        note_observed_rtt(elapsed_ms);
+        adopt_first_shot(origin, &target);
+    } else if target != origin {
+        remember_first_shot_failed(&target);
+    }
+    log_net_req(&target, method, path, via, elapsed_ms as u128, &result);
     result
 }
 
@@ -1687,6 +1988,8 @@ async fn edge_route(
     body: Option<Value>,
     token: Option<&str>,
     allow_retry: bool,
+    budget_ms: Option<u64>,
+    probe: bool,
 ) -> (Result<Value, String>, &'static str) {
     let cur = match normalize_base(origin) {
         Some(cur) => cur,
@@ -1752,7 +2055,18 @@ async fn edge_route(
     /* 总预算（3.0.14 真机）：被墙的 IP 常常是「黑洞丢包」而不是 RST —— 一次尝试会一直
        挂到客户端的 20 秒超时，3 次重试就是 60 秒，首页 50 秒还在转圈。
        这里给整个逻辑请求封顶，超时按链路层失败返回，让前端立刻换线重试。 */
-    let budget = request_budget_for(&cur);
+    let budget = match budget_ms {
+        /* 3.0.22：首屏首枪自带预算（真机 1.5s 就够露馅），且只跟「全局预算」取小 —— 不会因为
+           全局开关被放开就退回 12 秒。下界 300ms 防止调用方传 0 把请求直接掐死。 */
+        Some(ms) => request_budget_for(&cur).min(Duration::from_millis(ms.clamp(300, 30_000))),
+        /* 3.0.22-c：探活的预算是单独一条通道 —— 从没成功过的 origin 只给 1.5 秒，
+           不然死族会按 3–6 秒把并发槽占满（见 probe_budget_for）。 */
+        None if probe => probe_budget_for(&cur),
+        /* 3.0.22-c 第三刀：首枪只能打「从没成功过的固定主域」时也只给 1.5 秒 ——
+           主域是黑洞就不该按自适应 3–6 秒白等（前面还有改道这一层兜着）。 */
+        None if first_shot_short_budget(&cur) => Duration::from_millis(PROBE_NEVER_BUDGET_MS),
+        None => request_budget_for(&cur),
+    };
     let value = match tokio::time::timeout(budget, with_retry(can_retry, || {
         attempt += 1;
         let attempt = attempt;
@@ -2203,6 +2517,102 @@ async fn fetch_bytes_impl(url: &str, range: Option<&str>) -> Result<RawBytes, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /* 3.0.22-b：首屏「首次连接」预算 = clamp(2 × RTT, 3s, 6s)。
+       真机（小米九）可用线路单请求 0.78–3.05s；旧的固定 1.5s 会把它们全部判死
+       （同一 origin 连出 `ms=1501 err=timeout` → `ms=1501 err=timeout` → `ms=1340 ok`）。 */
+    #[test]
+    fn first_connect_budget_follows_rtt_between_floor_and_ceiling() {
+        assert_eq!(first_connect_for(0), 3_000, "还没有成功样本时取下限");
+        assert_eq!(first_connect_for(178), 3_000, "LAX 边缘 178ms 仍取下限 3s");
+        assert_eq!(first_connect_for(1_462), 3_000, "实测探活 1462ms（2×1462 < 3s）→ 仍取下限 3s");
+        assert_eq!(first_connect_for(2_100), 4_200, "2 × RTT 落区间内时按 RTT 走");
+        assert_eq!(first_connect_for(3_050), 6_000, "3.05s 的线路 → 封顶 6s");
+        assert_eq!(first_connect_for(60_000), 6_000, "再慢也不许超过上限");
+    }
+
+    /* 3.0.22-c：探活预算与内容预算分开。
+       从没成功过的 origin 探活只给 1.2–1.5s（快速判死），成功过的（含磁盘 last_good）
+       仍走自适应 3–6s —— 不能把「慢但能用」的那条一起误杀（W115 的教训）。 */
+    #[test]
+    fn probe_budget_stays_short_for_never_succeeded_origins() {
+        let _guard = crate::line_health::test_state_lock();
+        let dir = std::env::temp_dir().join(format!("hguox-probe-budget-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        bind_base(&dir);
+        crate::line_health::bind(&dir);
+
+        let dead = "https://never.example.invalid";
+        let good = "https://thu.wsaditmwl.cc";
+        crate::line_health::note_success(good);
+
+        /* 冷启动期：内容请求按自适应走（≥3s），探活对从没成功过的只给 1.2–1.5s */
+        set_boot_budget(4_500);
+        let probe_dead = probe_budget_for(dead);
+        assert!(probe_dead <= Duration::from_millis(1_500), "死族探活必须 ≤1.5s，实际 {probe_dead:?}");
+        assert!(probe_dead >= Duration::from_millis(1_200), "死族探活预算不低于 1.2s，实际 {probe_dead:?}");
+        assert!(
+            request_budget_for(dead) >= Duration::from_millis(3_000),
+            "内容请求仍是自适应 3–6s，实际 {:?}",
+            request_budget_for(dead)
+        );
+        assert!(
+            probe_budget_for(good) >= Duration::from_millis(3_000),
+            "成功过的 origin 不许被短预算误杀"
+        );
+
+        /* 内容出现后（boot 预算放开）：内容请求回到 12s，探活仍是短预算快速判死 */
+        set_boot_budget(0);
+        assert_eq!(request_budget_for(dead), Duration::from_millis(NORMAL_BUDGET_MS));
+        assert!(
+            probe_budget_for(dead) <= Duration::from_millis(1_500),
+            "内容出现后探活仍然是 1.2–1.5s 快速判死"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /* 3.0.22-c 第三刀：首枪决策 —— 主域从没成功过时优先打候选，没候选才打主域。 */
+    #[test]
+    fn first_shot_prefers_a_good_candidate_over_the_main_domain() {
+        let seed = "https://thu.wsaditmwl.cc";
+        assert_eq!(
+            first_shot_decision(false, false, Some(seed.to_string())),
+            FirstShot::Keep,
+            "不是固定主域就别改道"
+        );
+        assert_eq!(
+            first_shot_decision(true, true, Some(seed.to_string())),
+            FirstShot::Keep,
+            "主域成功过就别改道（它自己就是好线路）"
+        );
+        assert_eq!(
+            first_shot_decision(true, false, Some(seed.to_string())),
+            FirstShot::Redirect(seed.to_string()),
+            "主域从没成功过 + 有候选 → 改道"
+        );
+        assert_eq!(
+            first_shot_decision(true, false, None),
+            FirstShot::OnlyCandidate,
+            "一条候选都没有时才让主域当首枪"
+        );
+    }
+
+    /* 移动最大值：慢样本要留得住，网络变快后要能降回来（历史值每次衰减 25%）。 */
+    #[test]
+    fn observed_rtt_moving_max_decays_towards_faster_samples() {
+        let mut prev = 0u64;
+        prev = moving_max(prev, 1_200);
+        assert_eq!(prev, 1_200);
+        prev = moving_max(prev, 3_000);
+        assert_eq!(prev, 3_000, "更慢的样本直接接管");
+        prev = moving_max(prev, 200);
+        assert_eq!(prev, 2_250, "快样本不会把预算立刻拉低（3s × 0.75）");
+        for _ in 0..12 {
+            prev = moving_max(prev, 200);
+        }
+        assert_eq!(prev, 200, "连续快样本最终收敛到新的真实水平");
+        assert_eq!(moving_max(0, 5_000), 5_000);
+    }
 
     #[test]
     fn media_generation_survives_repeated_refreshes_of_same_configuration() {

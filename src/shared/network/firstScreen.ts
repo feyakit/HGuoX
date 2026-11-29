@@ -13,6 +13,21 @@ import { ApiError } from "../api/api";
 /** 三次重试的退避间隔（毫秒），与需求 1s / 3s / 7s 一一对应。 */
 export const FIRST_SCREEN_RETRY_DELAYS: readonly number[] = [1000, 3000, 7000];
 
+/** 首屏每次尝试该用多短的预算（毫秒）；`undefined` = 由后端决定。
+ *
+ *  3.0.22 这里写死过 1500ms，理由是「被墙的线路一秒半就露馅」。真机（小米九 / 2026-11-28 /
+ *  W115）推翻了它：红线是**唯一能用**的线路在 CloudFront LAX 边缘上，单请求实测
+ *  0.78 / 2.10 / 3.05 秒，同一 origin 连出 `ms=1501 err=timeout` → `ms=1501 err=timeout`
+ *  → `ms=1340 ok` —— 1.5s 杀掉的恰恰是能用的那条。
+ *
+ *  现在预算归后端：`net::first_connect_ms()` = `clamp(2 × 实测 RTT, 3s, 6s)`，
+ *  生效值写进 logcat（`[net] first budget=3000ms rtt=1462ms`）。前端不再传数字，
+ *  否则前端的小值会把后端的自适应值 `min()` 掉，等于白改。
+ */
+export function firstScreenBudget(_ctx: { attempt: number; switched: boolean; lastKind: string }): number | undefined {
+  return undefined;
+}
+
 export type RetryDeps = {
   /** 覆盖退避间隔（测试用短延迟） */
   delays?: readonly number[];
@@ -45,16 +60,23 @@ export function faultKindOf(error: unknown): string {
 /**
  * 跑一次首屏请求；失败就换线 + 退避重试，最多 `delays.length` 次。
  * 全部失败后把**最后一次**的错误原样抛出去（错误页还是拿同一份文案）。
+ *
+ * 3.0.22：`run` 收到这次尝试的上下文（第几次 / 刚换过线没 / 上一次失败类型），
+ * 调用方据此给每次尝试不同的请求预算（见 [`firstScreenBudget`]）。
  */
-export async function withLineRetries<T>(run: () => Promise<T>, deps: RetryDeps = {}): Promise<T> {
+export async function withLineRetries<T>(
+  run: (ctx: { attempt: number; switched: boolean; lastKind: string }) => Promise<T>,
+  deps: RetryDeps = {},
+): Promise<T> {
   const delays = deps.delays ?? FIRST_SCREEN_RETRY_DELAYS;
   const sleep = deps.sleep ?? defaultSleep;
   const shouldRetry = deps.shouldRetry ?? (() => true);
   const tried = [...(deps.tried ?? [])];
 
   let last: unknown;
+  let switched = false;
   try {
-    return await run();
+    return await run({ attempt: 1, switched: false, lastKind: "" });
   } catch (error) {
     last = error;
   }
@@ -72,10 +94,11 @@ export async function withLineRetries<T>(run: () => Promise<T>, deps: RetryDeps 
       }
     }
     if (host) tried.push(host);
+    switched = !!host;
     deps.onRetry?.({ n, delay, err: last, host });
     await sleep(delay);
     try {
-      return await run();
+      return await run({ attempt: n + 1, switched, lastKind: faultKindOf(last) });
     } catch (error) {
       last = error;
     }
