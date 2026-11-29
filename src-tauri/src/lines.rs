@@ -69,6 +69,14 @@ const PROBE_CONCURRENCY: usize = 4;
 const PROBE_RESERVED_SLOTS: usize = 1;
 /// 3.0.22-c：从没成功过的族，同一时刻只放 1 条探活（死族并发上限）。
 const PROBE_DEAD_FAMILY_LIMIT: usize = 1;
+/// 3.0.24：全部候选都在拒绝表里时的**强制重探**总量（并发仍受 [`PROBE_CONCURRENCY`] 约束）。
+///
+/// 4 条并发 × 8 条总量 ≈ 两批，最快 2 秒内就能判出「到底有没有一条能通」。
+/// 它有自己的预算闸门（[`ProbeGate::new`]）：走到这一步时全进程的 10 条预算通常
+/// 已经被前面的候选花光了，再借 `ProbeGate::process()` 就等于什么都不做。
+const FORCED_REPROBE_MAX: usize = 8;
+/// 强制重探单条候选的预算：和紧急换线一致（4–7 秒档），不跟首屏抢时间。
+const FORCED_REPROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const MIRROR_CACHE_TTL: Duration = Duration::from_secs(300);
 const MAIN_HEAD_START: Duration = Duration::from_millis(1000);
 const SETTLE_GRACE: Duration = Duration::from_millis(350);
@@ -1110,9 +1118,7 @@ fn note_probe_used() {
 /// 单测用：把全进程预算恢复成满额（`cargo test` 同进程跑多个用例）。
 #[cfg(test)]
 fn reset_process_probe_budget() {
-    use std::sync::atomic::Ordering;
-    PROCESS_PROBES_LEFT.store(PROCESS_PROBE_BUDGET, Ordering::Relaxed);
-    PROBE_EXHAUSTED_LOGGED.store(false, Ordering::Relaxed);
+    reset_probe_budget();
     for (sem, total) in [
         (general_sem(), PROBE_CONCURRENCY - PROBE_RESERVED_SLOTS),
         (reserved_sem(), PROBE_RESERVED_SLOTS),
@@ -1121,6 +1127,24 @@ fn reset_process_probe_budget() {
             permit.forget();
             sem.add_permits(total);
         }
+    }
+}
+
+/// 把全进程的探活预算恢复到满额（3.0.24：设置页「清空线路缓存并重探」用）。
+///
+/// 用户点这个按钮的场景就是「刚才哪条都不通」—— 那时 10 条预算多半已经花光，
+/// 不恢复的话刚清完拒绝表也一条都探不出去（用户会以为按钮没生效）。
+pub fn reset_probe_budget() {
+    use std::sync::atomic::Ordering;
+    PROCESS_PROBES_LEFT.store(PROCESS_PROBE_BUDGET, Ordering::Relaxed);
+    PROBE_EXHAUSTED_LOGGED.store(false, Ordering::Relaxed);
+}
+
+/// 清掉发布页列表的内存缓存（3.0.24）：手动重探不该被 5 分钟 TTL 的旧列表拖住 ——
+/// 上游换族很勤，旧列表往往就是「上一个已经被墙的族」。
+pub fn clear_mirrors_cache() {
+    if let Ok(mut cache) = MIRRORS_CACHE.write() {
+        *cache = None;
     }
 }
 
@@ -1140,6 +1164,25 @@ fn exhausted_hit(tier: &'static str, origin: &str) -> Hit {
 /// 同 [`probe_hit`]，超时可调：硬错误后的紧急换线只给 4 秒，
 /// 不能让一条被墙的镜像把首屏拖到 5 秒以上。
 async fn probe_hit_with(tier: &'static str, raw: &str, timeout: Duration, gate: &ProbeGate) -> Hit {
+    probe_hit_inner(tier, raw, timeout, gate, false).await
+}
+
+/// 强制重探专用（3.0.24）：**不看拒绝表**，探通就立刻清掉它的拒绝记录。
+///
+/// 为什么必须有这条路径：`probe_list` 早就会在「全部候选都在拒绝表里」时把候选原样退回去，
+/// 但 `probe_hit_with` 第一件事就是查拒绝表 —— 退回的候选又被逐个秒拒，
+/// 「强制放行」于是成了死代码，用户看到的仍然是「线路全部不可用」。
+async fn probe_hit_forced(tier: &'static str, raw: &str, timeout: Duration, gate: &ProbeGate) -> Hit {
+    probe_hit_inner(tier, raw, timeout, gate, true).await
+}
+
+async fn probe_hit_inner(
+    tier: &'static str,
+    raw: &str,
+    timeout: Duration,
+    gate: &ProbeGate,
+    force: bool,
+) -> Hit {
     let mut hit = Hit {
         tier,
         url: raw.to_owned(),
@@ -1155,11 +1198,16 @@ async fn probe_hit_with(tier: &'static str, raw: &str, timeout: Duration, gate: 
     };
     hit.url = origin.clone();
     let started = Instant::now();
-    /* 拒绝表命中：连探活都不发（真机复测看 `[net] skip …` 这行）。 */
+    /* 拒绝表命中：连探活都不发（真机复测看 `[net] skip …` 这行）。
+       `force`（全被拒时的强制重探）跳过这一步 —— 但那也要留一行，
+       否则真机上看到一次「拒绝表里的线路真的发出去了」会以为是 bug。 */
     if let Some(age) = crate::line_health::blocked_age(&origin) {
-        crate::netlog::skip_origin(&origin, "blocked", age);
-        hit.error = Some("本地拒绝表：这条线路的 TLS 握手被断过，本轮跳过".into());
-        return hit;
+        if !force {
+            crate::netlog::skip_origin(&origin, "blocked", age);
+            hit.error = Some("本地拒绝表：这条线路的 TLS 握手被断过，本轮跳过".into());
+            return hit;
+        }
+        crate::netlog::skip_origin(&origin, "forced", age);
     }
     /* 3.0.14 真机结论：这类网络对 TLS 握手是**概率性**阻断 —— 同一域名同一条线路
        一次 curl 三分之一的尝试 TLS 能过（实测 3 次里 1 次 200）。探活只打一枪的话，
@@ -1249,6 +1297,11 @@ async fn probe_hit_with(tier: &'static str, raw: &str, timeout: Duration, gate: 
         /* 3.0.22 A5：探活通过的地址登记成「可用候选」——内置种子不在发布页清单里，
            以前会被 `net::apply_base` 的允许清单挡掉（探通了也用不上）。 */
         remember_verified(&origin);
+        /* 3.0.24：强制重探探通 = 拒绝表判错了，立刻把记录删掉（不再等 TTL）。
+           正常探活不走这里（它本来就只在「没被拒」的候选上跑）。 */
+        if force {
+            crate::line_health::clear_deny(&origin);
+        }
     }
     hit
 }
@@ -1297,6 +1350,130 @@ fn probe_list(candidates: Vec<String>) -> Vec<String> {
         .into_iter()
         .filter(|origin| crate::line_health::blocked_age(origin).is_none())
         .collect()
+}
+
+/// 这一轮**所有**候选都在拒绝表里（3.0.24 改法二的触发条件）。
+///
+/// 空列表不算：一条候选都没有时是「没得探」，不是「全被拒」，强制重探也无事可做。
+fn all_candidates_denied(considered: &[String]) -> bool {
+    !considered.is_empty() && considered.iter().all(|origin| crate::line_health::blocked(origin))
+}
+
+/// 全被拒时强制重探一轮（3.0.24 改法二）。
+///
+/// 触发场景就是用户报的那个死锁：`refused` 一次就把两个可用族都写进拒绝表，
+/// 之后每个候选都被 `probe_hit_with` 秒拒，任何换线路径都只能返回 `all-down`。
+///
+/// 约束（与需求一致）：
+///   * 总量 ≤ [`FORCED_REPROBE_MAX`]（8），并发仍 ≤ [`PROBE_CONCURRENCY`]（4，全局信号量）；
+///   * 绕过拒绝表（[`probe_hit_forced`]），但**不授予任何凭据信任**，只登记「可用候选」；
+///   * 探到能通的立刻 `clear_deny`（[`probe_hit_forced`] 内部做），调用方拿到 base 就能切过去；
+///   * 打一行 `[net] forced re-probe n=<count> reason=all-denied`（真机复测就看它）。
+///
+/// 候选保序去重（调用方给的顺序 = 优先级：last-good / 镜像 / 种子 / 主域）。
+async fn forced_reprobe(candidates: Vec<(String, &'static str)>) -> Vec<Hit> {
+    let list = forced_reprobe_plan(candidates);
+    if list.is_empty() {
+        return Vec::new();
+    }
+    crate::netlog::forced_reprobe(list.len());
+    /* 单测注入：离线套件里没有真网络，「全被拒 → 强制重探 → 选中 + 清记录」这条链路
+       只能靠它跑通（真机路径永远走不到这儿）。 */
+    #[cfg(test)]
+    if let Some(stub) = FORCED_PROBE_STUB
+        .read()
+        .ok()
+        .and_then(|stub| stub.as_ref().cloned())
+    {
+        return list
+            .into_iter()
+            .map(|(origin, tier)| {
+                let ok_ms = stub
+                    .iter()
+                    .find(|(host, _)| *host == origin)
+                    .map(|(_, ms)| *ms);
+                let mut hit = Hit {
+                    tier,
+                    url: origin.clone(),
+                    ok: ok_ms.is_some(),
+                    reachable: true,
+                    ms: ok_ms.unwrap_or(60),
+                    status: Some(200),
+                    error: None,
+                };
+                if hit.ok {
+                    remember_verified(&origin);
+                    crate::line_health::clear_deny(&origin);
+                } else {
+                    hit.error = Some("stub: 这条不通".into());
+                }
+                hit
+            })
+            .collect();
+    }
+    /* 自带预算的闸门：走到这一步时全进程的探活配额多半已经花光，
+       借 `ProbeGate::process()` 会一条都拿不到（那就等于没强制）。 */
+    let gate = ProbeGate::new(FORCED_REPROBE_MAX);
+    let mut set = tokio::task::JoinSet::new();
+    for (origin, tier) in list {
+        let gate = gate.clone();
+        set.spawn(async move { probe_hit_forced(tier, &origin, FORCED_REPROBE_TIMEOUT, &gate).await });
+    }
+    let mut hits = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok(hit) = joined {
+            hits.push(hit);
+        }
+    }
+    hits
+}
+
+/// 强制重探的候选规划（纯函数，可单测）：按优先级去重、截到 [`FORCED_REPROBE_MAX`] 条。
+fn forced_reprobe_plan(candidates: Vec<(String, &'static str)>) -> Vec<(String, &'static str)> {
+    let mut seen = HashSet::new();
+    let mut list: Vec<(String, &'static str)> = Vec::new();
+    for (origin, tier) in candidates {
+        let Some(origin) = crate::net::normalize_base(&origin) else { continue };
+        if !seen.insert(origin.clone()) {
+            continue;
+        }
+        list.push((origin, tier));
+        if list.len() >= FORCED_REPROBE_MAX {
+            break;
+        }
+    }
+    list
+}
+
+/// 单测注入（3.0.24）：强制重探时「假装这些 origin 是通的（毫秒数）」，`None` = 用真网络。
+#[cfg(test)]
+static FORCED_PROBE_STUB: RwLock<Option<Vec<(String, u64)>>> = RwLock::new(None);
+
+#[cfg(test)]
+fn set_forced_probe_stub(stub: &[(String, u64)]) {
+    let mut slot = FORCED_PROBE_STUB.write().unwrap_or_else(|error| error.into_inner());
+    *slot = Some(stub.to_vec());
+}
+
+#[cfg(test)]
+fn clear_forced_probe_stub() {
+    let mut slot = FORCED_PROBE_STUB.write().unwrap_or_else(|error| error.into_inner());
+    *slot = None;
+}
+
+/// 把 (origin, tier) 列表里的 origin 收成「这一轮考虑过的候选」，供 [`all_candidates_denied`] 用。
+fn considered_origins(items: &[(String, &'static str)]) -> Vec<String> {
+    items.iter().map(|(origin, _)| origin.clone()).collect()
+}
+
+/// 追加候选到「考虑过」列表（保序去重）。只服务于 [`all_candidates_denied`] 的判定：
+/// 同一个 origin 在镜像/种子两处都出现时不该被算两次。
+fn consider(considered: &mut Vec<(String, &'static str)>, items: impl IntoIterator<Item = (String, &'static str)>) {
+    for (origin, tier) in items {
+        if !considered.iter().any(|(known, _)| known == origin) {
+            considered.push((origin, tier));
+        }
+    }
 }
 
 /// 域名族 = 主机名最后两段：`thu.aqkmowihz.cc` / `pku.aqkmowihz.cc` 同族 `aqkmowihz.cc`，
@@ -1503,12 +1680,23 @@ async fn auto_pick_full(
     };
 
     let mut set = tokio::task::JoinSet::new();
+    /* 3.0.24：这一轮**考虑过的候选**（按优先级：last-good → 自定义 → 发布页镜像 → 种子 →
+       过期的 last-good → 主域）。只用于最后判断「是不是全都被拒了，该强制重探一轮」。 */
+    let mut considered: Vec<(String, &'static str)> = Vec::new();
+    /* 24h 内的 last-good：被拒绝表挡住时 `auto_pick` 连探都不探，但它至少真通过一次，
+       强制重探必须在第一顺位试它。 */
+    if let Some(last) = crate::line_health::last_good_info().filter(|last| last.fresh()) {
+        if !is_fixed(&last.origin) && !hits.iter().any(|hit| hit.url == last.origin) {
+            consider(&mut considered, [(last.origin, "last-good")]);
+        }
+    }
     if main_pending {
         set.spawn(async move { main_handle.await.ok() });
     }
     /* 自定义线路永远先探：发布页列表拿不到（`listing` 是 Err）时它照样要参与，
        否则「镜像列表抓不到 + 主站不通」会直接把用户的可用自定义线路判死。 */
     if let Some(origin) = custom_candidate(&crate::net::base()) {
+        consider(&mut considered, [(origin.clone(), "custom")]);
         let gate = gate.clone();
         set.spawn(async move { Some(probe_hit_with("custom", &origin, AUTO_PROBE_TIMEOUT, &gate).await) });
     }
@@ -1536,6 +1724,7 @@ async fn auto_pick_full(
            3.0.22-b：再按「每族 ≤2 条」封顶 —— 单一死族的 8 个随机子域不能把预算吃光。 */
         let candidates = cap_per_family(probe_list(candidates));
         published = candidates.len();
+        consider(&mut considered, candidates.iter().map(|origin| (origin.clone(), "mirror")));
         for origin in candidates {
             let gate = gate.clone();
             set.spawn(async move {
@@ -1547,6 +1736,7 @@ async fn auto_pick_full(
        种子同样逐条真探活，不通就不会被选中；也绝不进信任集合。 */
     if published < SEED_MIN {
         let seeds = cap_per_family(probe_list(SEED_MIRRORS.iter().map(|origin| origin.to_string()).collect()));
+        consider(&mut considered, seeds.iter().map(|origin| (origin.clone(), "seed")));
         for origin in seeds {
             let gate = gate.clone();
             set.spawn(async move {
@@ -1564,12 +1754,16 @@ async fn auto_pick_full(
             && !crate::line_health::blocked(&last.origin)
             && last.origin != crate::net::base()
         {
+            consider(&mut considered, [(last.origin.clone(), "last-good-stale")]);
             let gate = gate.clone();
             set.spawn(async move {
                 Some(probe_hit_with("last-good-stale", &last.origin, AUTO_PROBE_TIMEOUT, &gate).await)
             });
         }
     }
+    /* 主域排最后：被墙网络里它最可能是死的，强制重探时先把名额给镜像和种子。
+       它在拒绝表里时这里**一个请求都没发**（见 auto_pick），但强制重探要能重新试它。 */
+    consider(&mut considered, [(FIXED[0].1.to_string(), "main")]);
 
     let mut settle_deadline: Option<tokio::time::Instant> = None;
     loop {
@@ -1597,6 +1791,16 @@ async fn auto_pick_full(
     note_probe_used();
 
     let mut result = pick_from_hits(&hits);
+    /* 3.0.24 改法二：一条都没通，而且**所有候选都在拒绝表里** —— 这不是「网络真的全挂了」，
+       而是拒绝表把候选清空了。此时不返回 all-down，强制重探一轮（≤8 条、并发 ≤4），
+       探通一条就切过去（它的拒绝记录在 `probe_hit_forced` 里已被删掉）。 */
+    if result["reason"] == "all-down" && all_candidates_denied(&considered_origins(&considered)) {
+        let forced = forced_reprobe(considered).await;
+        let rescued = forced.iter().any(|hit| hit.ok);
+        hits.extend(forced);
+        result = pick_from_hits(&hits);
+        result["forced_reprobe"] = json!(rescued);
+    }
     if let Err(error) = listing {
         result["mirror_error"] = json!(error);
     }
@@ -1715,7 +1919,7 @@ pub async fn failover_excluding(excludes: &[String]) -> Value {
         .take(FAILOVER_MAX)
         .collect();
 
-    let (winner, raced) = race_candidates(candidates, FAILOVER_PROBE, &gate).await;
+    let (winner, raced) = race_candidates(candidates.clone(), FAILOVER_PROBE, &gate).await;
     hits.extend(raced);
     if let Some(hit) = winner {
         crate::line_health::record_probe(hits.iter().map(Hit::json).collect());
@@ -1723,6 +1927,26 @@ pub async fn failover_excluding(excludes: &[String]) -> Value {
             "base": hit.url, "tier": "failover", "ms": hit.ms,
             "reason": "failover-ok", "candidates": hits.iter().map(Hit::json).collect::<Vec<_>>(),
         });
+    }
+
+    /* 3.0.24 改法二：第一阶段候选**全部**在拒绝表里 —— 上面那次 race 其实一条请求都没发
+       （每个候选都被 `probe_hit_with` 秒拒）。先去强制重探一轮，再考虑抓发布页（2–12 秒）。
+       这就是用户报的死锁：`refused` 一次把两个可用族都写进表，之后永远只能 all-down。 */
+    let mut forced_done = false;
+    if all_candidates_denied(&considered_origins(&candidates)) {
+        let forced = forced_reprobe(candidates.clone()).await;
+        forced_done = true;
+        let rescued = forced.iter().any(|hit| hit.ok);
+        hits.extend(forced);
+        if rescued {
+            crate::line_health::record_probe(hits.iter().map(Hit::json).collect());
+            let picked = pick_from_hits(&hits);
+            return json!({
+                "base": picked["base"].clone(), "tier": "failover", "ms": picked["ms"].clone(),
+                "reason": "failover-forced", "forced_reprobe": true,
+                "candidates": hits.iter().map(Hit::json).collect::<Vec<_>>(),
+            });
+        }
     }
 
     /* 第二阶段：磁盘缓存 + 内置种子全挂 → 抓一次发布页再试。
@@ -1744,7 +1968,7 @@ pub async fn failover_excluding(excludes: &[String]) -> Value {
             .into_iter()
             .take(FAILOVER_MAX)
             .collect();
-        let (winner, more) = race_candidates(fresh, FAILOVER_PROBE, &gate).await;
+        let (winner, more) = race_candidates(fresh.clone(), FAILOVER_PROBE, &gate).await;
         hits.extend(more);
         if let Some(hit) = winner {
             crate::line_health::record_probe(hits.iter().map(Hit::json).collect());
@@ -1753,11 +1977,28 @@ pub async fn failover_excluding(excludes: &[String]) -> Value {
                 "reason": "failover-published", "candidates": hits.iter().map(Hit::json).collect::<Vec<_>>(),
             });
         }
+        /* 新族也已经被拒绝表写死：同样强制放行一轮。整通调用最多一轮
+           （`forced_done`），免得一次换线把 8+8 条全烧在一个明显不通的网络里。 */
+        if !forced_done && all_candidates_denied(&considered_origins(&fresh)) {
+            let forced = forced_reprobe(fresh.clone()).await;
+            forced_done = true;
+            let rescued = forced.iter().any(|hit| hit.ok);
+            hits.extend(forced);
+            if rescued {
+                crate::line_health::record_probe(hits.iter().map(Hit::json).collect());
+                let picked = pick_from_hits(&hits);
+                return json!({
+                    "base": picked["base"].clone(), "tier": "failover", "ms": picked["ms"].clone(),
+                    "reason": "failover-forced", "forced_reprobe": true,
+                    "candidates": hits.iter().map(Hit::json).collect::<Vec<_>>(),
+                });
+            }
+        }
     }
 
     crate::line_health::record_probe(hits.iter().map(Hit::json).collect());
     json!({
-        "base": "", "tier": "none", "ms": 0, "reason": "all-down",
+        "base": "", "tier": "none", "ms": 0, "reason": "all-down", "forced_reprobe": forced_done,
         "candidates": hits.iter().map(Hit::json).collect::<Vec<_>>(),
     })
 }
@@ -2254,6 +2495,83 @@ mod tests {
         assert!(!hit.ok);
         assert_eq!(hit.error.as_deref(), Some("本地拒绝表：这条线路的 TLS 握手被断过，本轮跳过"));
         assert_eq!(gate.left(), PROBE_BUDGET, "跳过的 origin 不消耗探测预算");
+    }
+
+    /// 3.0.24 改法二（验收 4）：**全部候选都在拒绝表里** → 不再直接报 all-down，
+    /// 强制重探一轮（≤8 条、日志 `forced re-probe n=…`）；其中一条其实能通 →
+    /// 被 `pick_from_hits` 选中，并且它的拒绝记录**当场**被删掉（不等到 TTL）。
+    #[tokio::test]
+    async fn all_denied_candidates_fall_back_to_a_forced_reprobe() {
+        let _guard = crate::line_health::test_state_lock();
+        let dir = std::env::temp_dir().join(format!("hguox-forced-reprobe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        bind(&dir);
+        crate::line_health::bind(&dir);
+        clear_verified();
+        reset_process_probe_budget();
+
+        let a = "https://thu.denied.cc";
+        let b = "https://pku.denied.cc";
+        let c = "https://zju.denied.cc";
+        for origin in [a, b, c] {
+            crate::line_health::deny(origin, "refused");
+        }
+        let considered: Vec<(String, &'static str)> = vec![
+            (a.to_string(), "mirror"),
+            (b.to_string(), "mirror"),
+            (c.to_string(), "mirror"),
+        ];
+        assert!(
+            all_candidates_denied(&considered_origins(&considered)),
+            "三条都在拒绝表里 → 触发条件成立"
+        );
+        /* 只要有一条没被拒，就不该走强制重探（它本来就该被正常探到） */
+        assert!(
+            !all_candidates_denied(&[a.to_string(), "https://open.denied.cc".to_string()]),
+            "还有一条没被拒就不算 all-denied"
+        );
+
+        /* 模拟「只有 b 其实是通的」：这就是用户报的那个场景 ——
+           表把它们全判死了，但其中一条真的能通。 */
+        set_forced_probe_stub(&[(b.to_string(), 132)]);
+        let hits = forced_reprobe(considered).await;
+        clear_forced_probe_stub();
+
+        assert_eq!(hits.len(), 3, "强制重探把所有候选都试了一轮");
+        assert_eq!(hits.iter().filter(|hit| hit.ok).count(), 1, "只有 b 通");
+        let picked = pick_from_hits(&hits);
+        assert_eq!(picked["base"], b, "探通的那条被选中");
+        assert!(!crate::line_health::blocked(b), "探通就把它的拒绝记录删掉（不等到 TTL）");
+        assert!(crate::line_health::blocked(a), "没探通的仍然留在表里（下次别再白等）");
+        assert!(crate::line_health::blocked(c));
+        assert_eq!(crate::line_health::denied_origins().len(), 2, "表里只剩两条");
+
+        clear_verified();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 3.0.24：强制重探的候选规划 —— 保序去重、总量封顶 8 条（并发另有 4 条的全局闸门）。
+    #[test]
+    fn forced_reprobe_plan_keeps_priority_and_caps_at_eight() {
+        let many: Vec<(String, &'static str)> = (0..6)
+            .map(|index| (format!("https://thu.family{index}.cc"), "mirror"))
+            .chain((0..6).map(|index| (format!("https://pku.family{index}.cc"), "seed")))
+            .collect();
+        let planned = forced_reprobe_plan(many);
+        assert_eq!(planned.len(), FORCED_REPROBE_MAX, "最多 8 条");
+        assert_eq!(planned[0].0, "https://thu.family0.cc", "保序：先给的先试");
+        assert_eq!(planned.last().map(|(_, tier)| *tier), Some("seed"));
+
+        /* 重复 + 不合法（裸主机名 / http）一律去掉 */
+        let messy: Vec<(String, &'static str)> = vec![
+            ("https://thu.x.cc".into(), "mirror"),
+            ("https://thu.x.cc".into(), "seed"),
+            ("thu.x.cc".into(), "mirror"),
+            ("http://plain.x.cc".into(), "mirror"),
+        ];
+        let planned = forced_reprobe_plan(messy);
+        assert_eq!(planned.len(), 1, "{planned:?}");
+        assert_eq!(planned[0], ("https://thu.x.cc".to_string(), "mirror"));
     }
 
     fn hit(url: &str, ok: bool, ms: u64) -> Hit {

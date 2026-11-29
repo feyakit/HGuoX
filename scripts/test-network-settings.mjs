@@ -63,6 +63,17 @@ vite = await createServer({ root, server: { host: "127.0.0.1", port: 0, strictPo
           if (fixture.holdTest) await new Promise(resolve => { fixture.releaseTest = resolve; });
           return { ok: true, status: 200, ms: 42, via: "fixture" };
         }
+        /* 3.0.24 设置页「清空线路缓存并重探」：清拒绝表 + 立刻选一次线。
+           真机路径会换线路（这里也换，好验证 hg:line-changed 真的派了）。 */
+        if (command === "reset_line_denies") {
+          if (fixture.failReset) throw "fixture: 拒绝表清空失败";
+          const before = fixture.base;
+          fixture.base = "https://published.fixture.invalid";
+          fixture.custom = false;
+          fixture.resetCount = (fixture.resetCount ?? 0) + 1;
+          return { cleared: 3, previous: before, base: fixture.base, switched: before !== fixture.base,
+            cancelled: false, pick: { reason: "mirror-ok", forced_reprobe: false } };
+        }
         throw new Error(`Unexpected IPC: ${command}`);
       } } });
     }, { theme });
@@ -130,6 +141,31 @@ vite = await createServer({ root, server: { host: "127.0.0.1", port: 0, strictPo
     await page.waitForFunction(() => document.querySelector("#custom-line-address")?.value === "https://custom.fixture.invalid");
     assert.equal(await input.inputValue(), "https://custom.fixture.invalid");
     report.passed.push("Saved custom address fills the form after reopen; saving unchanged origin preserves login");
+    await context.close();
+  }
+  /* 3.0.24：设置 → 网络 → 「清空线路缓存并重探」。
+     验收三条：点得到、命令名对（reset_line_denies）、成功/失败提示都在。 */
+  {
+    const { page, context } = await open();
+    const entry = row(page, "清空线路缓存并重探");
+    assert.equal(await entry.count(), 1, "网络组里要有这一项");
+    assert.equal((await calls(page, "reset_line_denies")).length, 0, "点之前不该发命令");
+    await entry.click();
+    await page.getByText("已清空并重新探测", { exact: true }).waitFor();
+    assert.equal((await calls(page, "reset_line_denies")).length, 1, "点一次只发一次 reset_line_denies");
+    /* 真的换了线 → 派 hg:line-changed（各页据此重拉），标题里的当前线路跟着变 */
+    await page.waitForFunction(() => window.networkSettingsFixture.base === "https://published.fixture.invalid");
+    assert.equal(await page.evaluate(() => window.networkSettingsFixture.lineChanges), 1);
+    await page.getByText(/当前线路/).waitFor();
+    report.passed.push("Reset entry calls reset_line_denies once, toasts 已清空并重新探测, and a real switch emits hg:line-changed");
+
+    /* 失败路径：红字/toast 报错，且行恢复可点（不能卡在「正在重新探测…」） */
+    await page.evaluate(() => { window.networkSettingsFixture.failReset = true; });
+    await row(page, "清空线路缓存并重探").click();
+    await page.getByText("清空失败：fixture: 拒绝表清空失败", { exact: true }).waitFor();
+    assert.equal((await calls(page, "reset_line_denies")).length, 2);
+    assert.equal(await row(page, "清空线路缓存并重探").isDisabled(), false);
+    report.passed.push("Reset failure surfaces 清空失败：<detail> and leaves the entry tappable");
     await context.close();
   }
   {

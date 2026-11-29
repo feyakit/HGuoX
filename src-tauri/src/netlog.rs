@@ -62,8 +62,25 @@ pub fn switched(host: &str, reason: &str) {
 }
 
 /// 被墙 origin 写进拒绝表（3.0.21 A 节）。
-pub fn deny_origin(origin: &str, reason: &str) {
-    net(&deny_line(origin, reason));
+///
+/// 3.0.24 起带**生效值**：`ttl=10m count=2` —— 真机复测要能一眼看出
+/// 「这次判了多久、是不是重犯加重了」，不用去猜常量。
+pub fn deny_origin(origin: &str, reason: &str, ttl_s: u64, count: u32) {
+    net(&deny_line(origin, reason, ttl_s, count));
+}
+
+/// 全部候选都在拒绝表里时的强制重探（3.0.24）：
+/// `[net] forced re-probe n=6 reason=all-denied`。
+///
+/// 出现这行说明这一轮已经走到「再不强制放行就只能报线路全部不可用」的地步，
+/// 下一行 `switch` 就是重探的结果。
+pub fn forced_reprobe(count: usize) {
+    net(&forced_reprobe_line(count));
+}
+
+/// 强制重探那一行的纯函数形态（单测直接断言格式，不必去抓 logcat）。
+pub fn forced_reprobe_line(count: usize) -> String {
+    format!("[net] forced re-probe n={count} reason=all-denied")
 }
 
 /// 自动探活预算用尽（3.0.22）：`[net] probe budget exhausted n=10/10`。
@@ -145,8 +162,22 @@ pub fn host_of_str(origin: &str) -> String {
     host_of(origin)
 }
 
-pub fn deny_line(origin: &str, reason: &str) -> String {
-    format!("[net] deny origin={} reason={} ttl=24h", clean(&host_of(origin), "-"), clean(reason, "-"))
+/// `ttl` 用人读的单位（`10m` / `2h` / `90s`）：3.0.24 起同一张表里并存好几档有效期，
+/// 只写秒数的话真机日志没法一眼比出「是起步档还是加重档」。
+pub fn deny_line(origin: &str, reason: &str, ttl_s: u64, count: u32) -> String {
+    let ttl = if ttl_s % 3600 == 0 {
+        format!("{}h", ttl_s / 3600)
+    } else if ttl_s >= 60 {
+        format!("{}m", ttl_s / 60)
+    } else {
+        format!("{ttl_s}s")
+    };
+    format!(
+        "[net] deny origin={} reason={} ttl={} count={count}",
+        clean(&host_of(origin), "-"),
+        clean(reason, "-"),
+        clean(&ttl, "-")
+    )
 }
 
 pub fn skip_line(origin: &str, reason: &str, age_s: u64) -> String {
@@ -213,5 +244,30 @@ mod tests {
         assert_eq!(clean("a b=c", "-"), "abc");
         assert_eq!(clean("", "-"), "-");
         assert_eq!(clean("搜索", "-"), "-", "非 ASCII 一律剔除，避免 logcat 行被拆开");
+    }
+
+    /// 3.0.24：`deny` 行带生效 ttl 与重犯次数（真机复测要一眼看出「判了多久、第几次」）。
+    #[test]
+    fn deny_line_carries_the_effective_ttl_and_repeat_count() {
+        assert_eq!(
+            deny_line("https://qnv.example.cc/api/videos", "refused", 600, 1),
+            "[net] deny origin=qnv.example.cc reason=refused ttl=10m count=1"
+        );
+        assert_eq!(
+            deny_line("https://huangguoai.com", "tls", 7200, 1),
+            "[net] deny origin=huangguoai.com reason=tls ttl=2h count=1"
+        );
+        /* 加重之后：同一行里能看出是第 2 次、判了 30 分钟 */
+        assert_eq!(
+            deny_line("https://pku.example.cc", "refused", 1800, 2),
+            "[net] deny origin=pku.example.cc reason=refused ttl=30m count=2"
+        );
+    }
+
+    /// 3.0.24：强制重探那行的格式（真机复测 grep `forced re-probe`）。
+    #[test]
+    fn forced_reprobe_line_counts_the_candidates() {
+        assert_eq!(forced_reprobe_line(6), "[net] forced re-probe n=6 reason=all-denied");
+        assert_eq!(forced_reprobe_line(1), "[net] forced re-probe n=1 reason=all-denied");
     }
 }

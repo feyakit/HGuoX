@@ -285,6 +285,21 @@ pub async fn line_auto(state: State<'_, Api>) -> Result<Value, String> {
     let selection = begin_line_selection()?;
     crate::net::refresh_client();
     let pick = crate::lines::auto_pick().await;
+    let (previous, switched, cancelled) = apply_pick(&state, &pick, selection)?;
+    Ok(json!({
+        "previous": previous,
+        "base": crate::net::base(),
+        "switched": switched,
+        "cancelled": cancelled,
+        "pick": pick,
+    }))
+}
+
+/// 把一次选线结果落到当前线路上（`line_auto` / `reset_line_denies` 共用）。
+///
+/// 规则（与 3.0.14 起一致，不许改）：`all-down` 不动线路；选择过程中被新的选择打断
+/// （generation 变了）就不应用；换到「不可信 origin」时清会话、绝不搬凭据。
+fn apply_pick(state: &State<'_, Api>, pick: &Value, selection: u64) -> Result<(String, bool, bool), String> {
     let chosen = pick
         .get("base")
         .and_then(Value::as_str)
@@ -311,11 +326,36 @@ pub async fn line_auto(state: State<'_, Api>) -> Result<Value, String> {
             );
         }
     }
+    let cancelled = *generation != selection;
+    Ok((previous, switched, cancelled))
+}
+
+/// 设置页「清空线路缓存并重探」（3.0.24 改法三）。
+///
+/// 一次做完四件事：清拒绝表 + 内存黑名单/连续超时计数、清发布页列表内存缓存、
+/// 恢复全进程探活预算（否则刚清完也一条都探不出去）、立刻跑一次自动选线并应用结果。
+/// 返回清掉多少条拒绝记录，前端据此给 toast。
+#[tauri::command]
+pub async fn reset_line_denies(state: State<'_, Api>) -> Result<Value, String> {
+    let cleared = crate::line_health::reset_all();
+    crate::lines::clear_mirrors_cache();
+    crate::lines::reset_probe_budget();
+    let selection = begin_line_selection()?;
+    crate::net::refresh_client();
+    let pick = crate::lines::auto_pick().await;
+    let (previous, switched, cancelled) = apply_pick(&state, &pick, selection)?;
+    crate::playback_log::record("net.reset_denies", json!({
+        "cleared": cleared,
+        "base": crate::net::base(),
+        "switched": switched,
+        "reason": pick.get("reason"),
+    }));
     Ok(json!({
+        "cleared": cleared,
         "previous": previous,
         "base": crate::net::base(),
         "switched": switched,
-        "cancelled": *generation != selection,
+        "cancelled": cancelled,
         "pick": pick,
     }))
 }
