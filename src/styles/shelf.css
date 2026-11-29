@@ -1511,6 +1511,29 @@
   width: 34px;
   background: linear-gradient(90deg, #FFB347, #FF6B57, #7C5CFF);
 }
+/* 张数多时的「3 / 8」计数：与分段条同高（44px），保证 3 张与 8 张的 hero 总高逐像素一致 */
+.hg-spotlight-count {
+  display: flex; align-items: center; justify-content: center;
+  height: 44px; min-height: 44px;
+  font-size: 11px; font-weight: 700; letter-spacing: .04em;
+  color: rgba(255, 255, 255, 0.55);
+  font-variant-numeric: tabular-nums;
+}
+.hg-spotlight-count-now { color: rgba(255, 255, 255, 0.86); }
+.hg-spotlight-count-sep { padding: 0 3px; color: rgba(255, 255, 255, 0.32); }
+/* hero 首轮骨架：几何照抄真实卡（同 1px 边框、同 20px 圆角、同一个 --hg-hero-ratio），
+   首帧就占住最终尺寸，banners 落地时不会顶动下面的内容。 */
+.hg-spotlight-skel {
+  display: block; width: 100%;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 20px;
+  overflow: hidden;
+}
+.hg-spotlight-skel::before { content: ""; display: block; padding-top: var(--hg-hero-ratio, 56.25%); }
+@media (min-width: 720px) {
+  .hg-spotlight-skel::before { padding-top: var(--hg-hero-ratio-lg, 42%); }
+}
+.hg-spotlight-skel-bars { height: 44px; }
 
 /* Top 10 空心大号描边数字横滑榜 */
 .hg-top10-rail {
