@@ -530,6 +530,15 @@ export const api = {
   lineTryMain: () => call<LineTryMain>("line_try_main"),
   /* 线路体检：探一次 /api/videos，和自动选线同一判据 */
   lineHealth: () => call<LineHealth>("line_health"),
+  /* 3.0.24 设置页「清空线路缓存并重探」：清拒绝表 + 内存黑名单 + 探活预算，然后立刻选一次线。
+     真的换了线就派 `hg:line-changed`（各页重拉），并清掉接口读缓存（旧 origin 的数据不能留着）。 */
+  resetLineDenies: async () => {
+    const result = await invoke<{ cleared: number; base: string; switched: boolean; previous: string;
+      pick?: { reason?: string; forced_reprobe?: boolean } }>("reset_line_denies");
+    clearApiReadCache();
+    if (result?.switched) window.dispatchEvent(new Event("hg:line-changed"));
+    return result;
+  },
 
   /* 应用内代理：只影响本应用的上游网络请求。 */
   proxyState: () => call<ProxyState>("proxy_state"),

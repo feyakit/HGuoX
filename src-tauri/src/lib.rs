@@ -244,6 +244,7 @@ pub fn run() {
             api::line_failover_next,
             api::line_set_auto,
             api::line_health,
+            api::reset_line_denies,
             api::proxy_state,
             api::proxy_set,
             api::proxy_test,

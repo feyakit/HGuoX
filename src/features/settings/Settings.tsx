@@ -44,6 +44,8 @@ export default function Settings({ onBack }: { onBack: () => void; wide: boolean
   const playbackLog = usePlaybackLog();
   const [copyingLog, setCopyingLog] = useState(false);
   const [diagnosing, setDiagnosing] = useState(false);
+  /** 3.0.24「清空线路缓存并重探」进行中（防连点 + 行内文案切换） */
+  const [resettingDenies, setResettingDenies] = useState(false);
   const [diagReport, setDiagReport] = useState<string | null>(null);
   const [copyingReport, setCopyingReport] = useState(false);
   /* 退出登录：这一段壳（防连点 + 确认弹窗 + 失败红字）整块从「我的」页搬来，
@@ -240,6 +242,27 @@ export default function Settings({ onBack }: { onBack: () => void; wide: boolean
                   toast(`网络诊断失败：${detail}`, "info");
                 } finally {
                   setDiagnosing(false);
+                }
+              }} />
+            {/* 3.0.24：全部线路都不可用时的最后一招 —— 清空拒绝表 + 内存黑名单 + 探活预算，
+                然后立刻重探一次（后端 `reset_line_denies`）。真机上「refused 一次就把两个
+                可用族写进表、之后怎么换都说全部不可用」就靠这一项自救。 */}
+            <SettingsRow icon={<IRefresh size={16} />} title={resettingDenies ? "正在重新探测…" : "清空线路缓存并重探"}
+              sub="所有线路都不可用时点这里"
+              disabled={resettingDenies}
+              right={{ kind: "nav" }}
+              onClick={async () => {
+                if (resettingDenies) return;
+                setResettingDenies(true);
+                try {
+                  const result = await api.resetLineDenies();
+                  logLine(`[net_reset] cleared=${result?.cleared ?? 0} base=${hostOf(String(result?.base ?? ""))} reason=${String(result?.pick?.reason ?? "")}`);
+                  toast("已清空并重新探测", "ok");
+                } catch (error) {
+                  const detail = error instanceof Error ? error.message : typeof error === "string" ? error : "请稍后重试";
+                  toast(`清空失败：${detail}`, "info");
+                } finally {
+                  setResettingDenies(false);
                 }
               }} />
           </SettingsGroup>
