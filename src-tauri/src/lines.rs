@@ -2275,12 +2275,12 @@ mod tests {
                 granted += 1;
             }
         }
-        assert_eq!(granted, PROBE_BUDGET, "20 个候选并发抢，只应放行 8 条探活");
+        assert_eq!(granted, PROBE_BUDGET, "20 个候选并发抢，只应放行 PROBE_BUDGET 条探活");
         assert_eq!(gate.left(), 0, "预算应当被扣干净");
         assert!(peak.load(Ordering::SeqCst) <= PROBE_CONCURRENCY, "并发峰值 {} 超过 {}", peak.load(Ordering::SeqCst), PROBE_CONCURRENCY);
     }
 
-    /// 3.0.22 A4：探测预算挂在**全进程**上 —— 一次冷启动里「多次选线」共用 8 条。
+    /// 3.0.22 A4：探测预算挂在**全进程**上 —— 一次冷启动里「多次选线」共用 `PROBE_BUDGET` 条。
     ///
     /// 真机证据（小米九 / 2026-11-28）：18:55:09–18:55:15 的 5 秒内 24 条 `cmd=probe`
     /// （17 个不同 origin），因为 boot 的 line_auto、每次硬错误的 line_failover、
@@ -2289,24 +2289,32 @@ mod tests {
     async fn process_probe_budget_is_shared_across_batches() {
         let _guard = crate::line_health::test_state_lock();
         reset_process_probe_budget();
+        /* 两处都从 PROBE_BUDGET 推，不再把总数写死：3.0.22-b 把预算从 8 提到 10 之后，
+           这条用例一直红着（第一轮 6 条、第二轮实际还剩 4 条，断言却写死 2）。 */
+        const FIRST_ROUND: usize = 6;
         let first = ProbeGate::process();
         let mut granted = 0;
-        for _ in 0..6 {
+        for _ in 0..FIRST_ROUND {
             if first.slot(false, None).await.is_some() {
                 granted += 1;
             }
         }
-        assert_eq!(granted, 6, "第一轮选线先花掉 6 条");
+        assert_eq!(granted, FIRST_ROUND, "第一轮选线先花掉 {FIRST_ROUND} 条");
 
-        /* 第二次选线（新的 gate，但同一次冷启动）：只剩 2 条 */
+        /* 第二次选线（新的 gate，但同一次冷启动）：只剩 PROBE_BUDGET - FIRST_ROUND 条 */
         let second = ProbeGate::process();
         let mut more = 0;
-        for _ in 0..6 {
+        for _ in 0..FIRST_ROUND {
             if second.slot(false, None).await.is_some() {
                 more += 1;
             }
         }
-        assert_eq!(more, 2, "全进程总共只放行 8 条探活，第二次选线只剩 2 条");
+        assert_eq!(
+            more,
+            PROBE_BUDGET - FIRST_ROUND,
+            "全进程总共只放行 {PROBE_BUDGET} 条探活，第二次选线只剩 {} 条",
+            PROBE_BUDGET - FIRST_ROUND
+        );
         assert_eq!(second.left(), 0, "预算扣干净");
         assert!(ProbeGate::process().slot(false, None).await.is_none(), "用尽之后一条都不再发");
         reset_process_probe_budget();
