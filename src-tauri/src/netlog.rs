@@ -83,6 +83,53 @@ pub fn forced_reprobe_line(count: usize) -> String {
     format!("[net] forced re-probe n={count} reason=all-denied")
 }
 
+/// 一次自动选线开始（3.0.25）：`[net] pick start candidates=10`。
+///
+/// 「线路识别怎么这么慢」只能靠这三行定位：start（这一轮打算探几条）→
+/// 若干 `pick probe`（每条候选各自多久、通没通）→ `pick done`（总共花了多久）。
+/// 三行都带固定字段，真机 `adb logcat -s hguox-net` 直接读。
+pub fn pick_start(candidates: usize) {
+    net(&pick_start_line(candidates));
+}
+
+pub fn pick_start_line(candidates: usize) -> String {
+    format!("[net] pick start candidates={candidates}")
+}
+
+/// 单条候选的探活结果：`[net] pick probe host=thu.aqkmowihz.cc ms=812 ok`。
+pub fn pick_probe(host: &str, ms: u128, ok: bool) {
+    net(&pick_probe_line(host, ms, ok));
+}
+
+pub fn pick_probe_line(host: &str, ms: u128, ok: bool) -> String {
+    format!(
+        "[net] pick probe host={} ms={ms} {}",
+        clean(host, "-"),
+        if ok { "ok" } else { "err" }
+    )
+}
+
+/// 一轮选线收工：`[net] pick done line=thu.aqkmowihz.cc took=1180 probes=6 reason=mirror-ok`。
+///
+/// `took` 是从进入 `auto_pick` 到出结果的墙钟毫秒；`probes` 是这一轮真发出去的探活条数
+/// （0 = 直接采纳 last_good，用户体感应该是「秒开」）。
+pub fn pick_done(host: &str, took_ms: u128, probes: usize, reason: &str) {
+    net(&pick_done_line(host, took_ms, probes, reason));
+}
+
+pub fn pick_done_line(host: &str, took_ms: u128, probes: usize, reason: &str) -> String {
+    format!(
+        "[net] pick done line={} took={took_ms} probes={probes} reason={}",
+        clean(host, "-"),
+        clean(reason, "-")
+    )
+}
+
+/// 预算不够、这一轮跳过强制重探（3.0.25）。
+pub fn forced_reprobe_skipped(left_ms: u128) {
+    net(&format!("[net] forced re-probe skipped left={left_ms}ms"));
+}
+
 /// 自动探活预算用尽（3.0.22）：`[net] probe budget exhausted n=10/10`。
 ///
 /// 真机复测就看这一行：出现它说明这一轮冷启动的探测配额已经用光，后面的候选
