@@ -60,6 +60,9 @@ const DAY = 24 * 60 * 60 * 1000;
 const WEEK = 7 * DAY;
 /* 主推展台自动轮换间隔：2.1.2 有、3.0.0 重构时丢了（报告 7「三分钟内无自动轮换」） */
 const HERO_ROTATE_MS = 6000;
+/* 分段指示条：任何张数都铺横条，超过这个数就按容器宽度压缩每条的槽位（不换成数字、不隐藏）。
+   每条仍然占满 44px 高，保证 hero 整块高度与张数无关。 */
+const HERO_PIPS_COMPACT = 5;
 
 /** 空闲时再跑（有 requestIdleCallback 就用，超时兜底到 900ms；返回取消函数）。
  *  首屏之后的预取/次要货架都走这里：不跟首帧抢主线程和带宽。 */
@@ -164,6 +167,10 @@ export default function Home({ active }: { active: boolean; bottomInset?: number
   const [lineOpen, setLineOpen] = useState(false);
   /* 官网首页 banners（C 节）：非空时 hero 只按它来，空则回落到原来的口碑榜规则 */
   const [banners, setBanners] = useState<HomeBanner[]>([]);
+  /* banners 的**首轮问询是否已经落定**（成功或失败都算）。
+     落定之前 hero 区只出骨架，不许先拿口碑榜 3 部顶上去再换成官网横幅 ——
+     那正是真机「进页 3 部、下拉刷新变 8 部、hero 跟着变窄」的跳动来源。 */
+  const [bannersResolved, setBannersResolved] = useState(false);
   const bannersAt = useRef(0);
   const [heroIndex, setHeroIndex] = useState(0);
   const [heroDragX, setHeroDragX] = useState(0);
@@ -421,6 +428,10 @@ export default function Home({ active }: { active: boolean; bottomInset?: number
       if (rows.length) logLine(`[home] banners=${rows.length} order=${rows.map(b => b.video_id).join(",")}`);
     } catch (e) {
       logLine(`[home] banners 拉取失败，回落口碑榜：${(e as Error)?.message ?? e}`);
+    } finally {
+      /* 成功/失败都算「官网已经问过了」：失败才允许 hero 回落到口碑榜，
+         成功之后即使 0 条也算落定（同样回退口碑榜 3 部）。 */
+      if (aliveRef.current) setBannersResolved(true);
     }
   }, []);
 
@@ -593,11 +604,15 @@ export default function Home({ active }: { active: boolean; bottomInset?: number
   const visibleRanks = useMemo(() => filterAllowed(topRanks), [topRanks, filterAllowed]);
   const visibleOriginals = useMemo(() => filterAllowed(originals), [originals, filterAllowed]);
 
-  /* 0. 官网主推横幅（C 节，口径已定）：只要有 banners 就用它，**顺序即官网顺序**，
-        几条算几条，不和热播榜做任何排重；单条缺标题（详情补全失败）就跳过那一条。
-        banners 为空/失败时才回落到下面第 1 段原来的口碑榜规则。 */
+  /* 0. 官网主推横幅（C 节，口径已定）：banners **有几条就几部**，顺序即官网顺序，
+        不截断、不轮空、不和热播榜做任何排重。
+        3.0.23 修正两处跳动源：
+          · 不再按「有没有剧名」筛掉 —— 剧名是阶段二才补的，按它筛会让 hero 在
+            「banner 到手」和「剧名补全」之间从 3 张变成 8 张（真机所见）；
+          · 张数与几何彻底解耦：卡永远满宽单张，多出来的只是轮播页（见 viewport 的固定比例）。
+        缺名的这一刻只影响文字，不影响张数与尺寸。 */
   const bannerHeroes = useMemo<HeroSpot[]>(() => banners
-    .filter(b => (b.title || "").trim().length > 0)
+    .filter(b => b.video_id > 0 && !!b.image_url)
     .map(b => ({
       id: b.video_id,
       title: (b.title || "").trim(),
@@ -613,6 +628,9 @@ export default function Home({ active }: { active: boolean; bottomInset?: number
   /* 1. 顶部主推优选：优先从源站真实「口碑推荐榜」挑选高分剧，并主动错峰避开下方热播榜前 10 */
   const heroes = useMemo<HeroSpot[]>(() => {
     if (bannerHeroes.length) return bannerHeroes;
+    /* 官网 banners 还在路上：hero 区走骨架，**不许**先拿口碑榜/默认流顶上再换
+       （先 3 部、后 8 部的跳动就是这条回退分支在首帧抢先渲染造成的）。 */
+    if (!bannersResolved) return [];
     const hotTop10 = new Set(visibleRanks.map(r => r.video_id));
     const hotTop3 = new Set(visibleRanks.slice(0, 3).map(r => r.video_id));
     const picked: HeroSpot[] = [];
@@ -681,7 +699,7 @@ export default function Home({ active }: { active: boolean; bottomInset?: number
       }
     }
     return picked;
-  }, [bannerHeroes, visibleRecRanks, visibleRanks, visible]);
+  }, [bannerHeroes, bannersResolved, visibleRecRanks, visibleRanks, visible]);
 
   const safeHeroIdx = Math.min(heroIndex, Math.max(heroes.length - 1, 0));
   const hero = heroes[safeHeroIdx];
@@ -951,6 +969,21 @@ export default function Home({ active }: { active: boolean; bottomInset?: number
             )}
 
             {/* 1. 影院级单主推展台（平滑横滑轮播 + 错峰避重 + 一键直达播放） */}
+            {/* banners 首轮未落地：hero 位置先摆一块**同尺寸**骨架（同圆角、同比例、同边距），
+                绝不先渲口碑榜 3 部 —— 那是「进页 3 部、刷新变 8 部」跳动的源头。 */}
+            {!hero && !bannersResolved && tab === "all" && (
+              <div className="hg-spotlight-shell a-rise" data-hero-skeleton="true" aria-hidden="true">
+                <div className="hg-spotlight-viewport" style={{
+                  "--hg-hero-ratio": "56.25%",
+                  "--hg-hero-ratio-lg": "42.00%",
+                } as CSSProperties}>
+                  <div className="hg-spotlight-skel shimmer" />
+                </div>
+                {/* 指示行占位：真实卡下面那一行（分段条或「1 / N」计数）固定 44px，
+                    骨架也占住它，banners 落地时整块高度一格都不动。 */}
+                <div className="hg-spotlight-skel-bars" aria-hidden="true" />
+              </div>
+            )}
             {hero && (
               <div
                 className="hg-spotlight-shell a-rise"
@@ -990,16 +1023,14 @@ export default function Home({ active }: { active: boolean; bottomInset?: number
                 onTouchCancel={() => { heroTouch.current = null; setHeroDragX(0); }}
               >
                 <div className="hg-spotlight-viewport" style={(() => {
-                  const usingBanners = bannerHeroes.length > 0;
-                  const measured = hero ? heroRatios[hero.id] : undefined;
-                  /* 官网宽幅 banner 允许 40%–64%（约 2.5:1 到 16:10），默认 56.25%（16:9）；
-                     回落竖版封面固定 64% 并偏上对齐，防止人物头部被裁切。 */
-                  const ratio = usingBanners
-                    ? (measured ? Math.max(0.4, Math.min(0.64, measured)) : 0.5625)
-                    : 0.64;
-                  const ratioLg = usingBanners
-                    ? (measured ? Math.max(0.34, Math.min(0.48, measured)) : 0.42)
-                    : 0.38;
+                  /* 3.0.23：hero 高度是**常量**，只跟容器宽度有关 ——
+                     不随张数变，也不随当前这张图的宽高比变（图片一律 object-fit: cover 裁切）。
+                     官网横幅 16:9（56.25%，宽屏 42%）；口碑榜回退**同一档**，
+                     这样「8 部 / 3 部 / 0 部」三种情况整块高度逐像素相同。
+                     （旧实现按 onDimensions 量到的比例定高，3 部 278.31 / 8 部 250.19，
+                       轮播到不同比例的 banner 还会一格格跳 —— 用户说的「hero 变窄」。） */
+                  const ratio = 0.5625;
+                  const ratioLg = 0.42;
                   return {
                     "--hg-hero-ratio": `${(ratio * 100).toFixed(2)}%`,
                     "--hg-hero-ratio-lg": `${(ratioLg * 100).toFixed(2)}%`,
@@ -1031,11 +1062,15 @@ export default function Home({ active }: { active: boolean; bottomInset?: number
                           <span className="hg-spotlight-body">
                             <span className="hg-spotlight-info">
                               <span className="hg-spotlight-title">{h.title}</span>
-                              <span className="hg-spotlight-sub">
-                                {h.tags?.length ? h.tags.slice(0, 3).join(" · ") : "精选剧集"}
-                                {" · "}
-                                {h.is_finished ? `全 ${h.episode_count || h.total_episodes || "?"} 集` : `更新至 ${h.episode_count ?? "?"} 集`}
-                              </span>
+                              {/* 剧名还没补全时（banner 只带封面）只留封面 + 播放键，
+                                  不显示「更新至 0 集」这种假信息；补全到了再原地补上。 */}
+                              {!!h.title && (
+                                <span className="hg-spotlight-sub">
+                                  {h.tags?.length ? h.tags.slice(0, 3).join(" · ") : "精选剧集"}
+                                  {" · "}
+                                  {h.is_finished ? `全 ${h.episode_count || h.total_episodes || "?"} 集` : `更新至 ${h.episode_count ?? "?"} 集`}
+                                </span>
+                              )}
                             </span>
                           </span>
                         </Button>
@@ -1049,7 +1084,11 @@ export default function Home({ active }: { active: boolean; bottomInset?: number
                   </div>
                 </div>
                 {heroes.length > 1 && (
-                  <div className="hg-spotlight-bars" role="tablist" aria-label="精选焦点切换">
+                  <div
+                    className={`hg-spotlight-bars${heroes.length > HERO_PIPS_COMPACT ? " is-compact" : ""}`}
+                    role="tablist"
+                    aria-label="精选焦点切换"
+                  >
                     {heroes.map((h, i) => (
                       <button key={h.id} type="button" role="tab"
                         className="hg-spotlight-bar"
