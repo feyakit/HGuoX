@@ -203,6 +203,8 @@ const fixture = {
       slides: slides.length,
       active: [...slides].findIndex((el) => el.getAttribute("data-active") === "true"),
       bars: bars.length,
+      barsCompact: !!document.querySelector(".hg-spotlight-bars.is-compact"),
+      barsOn: [...bars].findIndex((el) => (el as HTMLElement).dataset.on === "true"),
       counterText: (counter?.textContent ?? "").replace(/\s+/g, " ").trim(),
       titles: [...slides].map((s) => (s.querySelector(".hg-spotlight-title")?.textContent ?? "").trim()),
       shell: rectOf(shell),

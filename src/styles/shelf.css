@@ -1511,16 +1511,18 @@
   width: 34px;
   background: linear-gradient(90deg, #FFB347, #FF6B57, #7C5CFF);
 }
-/* 张数多时的「3 / 8」计数：与分段条同高（44px），保证 3 张与 8 张的 hero 总高逐像素一致 */
-.hg-spotlight-count {
-  display: flex; align-items: center; justify-content: center;
-  height: 44px; min-height: 44px;
-  font-size: 11px; font-weight: 700; letter-spacing: .04em;
-  color: rgba(255, 255, 255, 0.55);
-  font-variant-numeric: tabular-nums;
+/* 张数多（官网一次给 8/10 条）时：横条照旧，只把每条槽位按容器宽度压缩，
+   条本身仍然 44px 高（hero 总高不受影响），选中的一条更亮更长。 */
+.hg-spotlight-bars.is-compact { padding: 0 2px; }
+.hg-spotlight-bars.is-compact .hg-spotlight-bar {
+  flex: 1 1 0; width: auto; min-width: 0; max-width: 44px;
 }
-.hg-spotlight-count-now { color: rgba(255, 255, 255, 0.86); }
-.hg-spotlight-count-sep { padding: 0 3px; color: rgba(255, 255, 255, 0.32); }
+.hg-spotlight-bars.is-compact .hg-spotlight-bar::before {
+  width: 28px; max-width: calc(100% - 6px);
+}
+.hg-spotlight-bars.is-compact .hg-spotlight-bar[data-on="true"]::before {
+  width: 38px;
+}
 /* hero 首轮骨架：几何照抄真实卡（同 1px 边框、同 20px 圆角、同一个 --hg-hero-ratio），
    首帧就占住最终尺寸，banners 落地时不会顶动下面的内容。 */
 .hg-spotlight-skel {

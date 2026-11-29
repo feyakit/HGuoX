@@ -183,6 +183,14 @@ try {
   const swipeTo = await snap(g.page);
   check("hero 左滑切到下一张", swipeTo.active === (swipeFrom.active + 1) % swipeFrom.slides,
     { from: swipeFrom.active, to: swipeTo.active, slides: swipeFrom.slides });
+  check("左滑后横条选中态同步", swipeTo.barsOn === swipeTo.active, { barsOn: swipeTo.barsOn, active: swipeTo.active });
+
+  /* 点第 5 条横条 → 切到第 5 张 */
+  await g.page.locator(".hg-spotlight-bar").nth(4).click();
+  await g.page.waitForTimeout(700);
+  const tapped = await snap(g.page);
+  check("点横条第 5 条切到第 5 张", tapped.active === 4 && tapped.barsOn === 4, { active: tapped.active, barsOn: tapped.barsOn });
+  check("点横条后 hero 尺寸不变", sameGeom(geom(swipeTo.shell), geom(tapped.shell)), { a: geom(swipeTo.shell), b: geom(tapped.shell) });
 
   let detailOpened = false;
   try {
@@ -198,7 +206,20 @@ try {
   check("下拉刷新真的打了 force api_home", c8.refreshFired === true, { calls: c8.afterRefresh.apiHomeCalls });
   check("官网 3 条 → hero 3 部", c3.before.slides === 3, { slides: c3.before.slides });
   check("官网 0 条 → 回退口碑榜 3 部", c0.before.slides === 3, { slides: c0.before.slides, titles: c0.before.titles });
-  check("0 条回退仍是满宽单卡（比例 64%）", c0.before.heroRatioVar === "64.00%", { ratio: c0.before.heroRatioVar });
+  check("0 条回退仍是满宽单卡（比例也是 56.25%，与 8 部同高）", c0.before.heroRatioVar === "56.25%", { ratio: c0.before.heroRatioVar });
+
+  /* 横条指示：任何张数都是 .hg-spotlight-bars，8 部压缩槽位，绝不换成数字计数 */
+  check("8 部：下方是 8 条横条（不是「1/8」数字计数）",
+    c8.before.bars === 8 && c8.before.counterText === "",
+    { bars: c8.before.bars, counter: c8.before.counterText });
+  check("8 部：横条按容器宽度压缩（is-compact）", c8.before.barsCompact === true, { compact: c8.before.barsCompact });
+  check("3 部：下方是 3 条横条（原样式，不压缩）",
+    c3.before.bars === 3 && c3.before.barsCompact === false && c3.before.counterText === "",
+    { bars: c3.before.bars, compact: c3.before.barsCompact });
+  check("0 条回退：下方是 3 条横条", c0.before.bars === 3 && c0.before.counterText === "", { bars: c0.before.bars });
+  check("8 部：三条几何场景（8/3/0）hero 高度逐像素相同",
+    sameGeom(geom(c8.before.shell), geom(c3.before.shell)) && sameGeom(geom(c8.before.shell), geom(c0.before.shell)),
+    { b8: geom(c8.before.shell), b3: geom(c3.before.shell), b0: geom(c0.before.shell) });
 
   check("3 部与 8 部：hero 外框 x/y/w/h 完全一致", sameGeom(geom(c8.before.shell), geom(c3.before.shell)), {
     b8: geom(c8.before.shell), b3: geom(c3.before.shell),

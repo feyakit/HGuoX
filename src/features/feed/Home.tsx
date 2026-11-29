@@ -60,9 +60,9 @@ const DAY = 24 * 60 * 60 * 1000;
 const WEEK = 7 * DAY;
 /* 主推展台自动轮换间隔：2.1.2 有、3.0.0 重构时丢了（报告 7「三分钟内无自动轮换」） */
 const HERO_ROTATE_MS = 6000;
-/* 分段指示条最多铺几条：每条 44px 命中区，超过这个数就改成「3 / 8」计数，
-   免得 10 条 banner 把指示条挤出容器（hero 本体几何不受影响，两种形态都是同高一行）。 */
-const HERO_PIPS_MAX = 5;
+/* 分段指示条：任何张数都铺横条，超过这个数就按容器宽度压缩每条的槽位（不换成数字、不隐藏）。
+   每条仍然占满 44px 高，保证 hero 整块高度与张数无关。 */
+const HERO_PIPS_COMPACT = 5;
 
 /** 空闲时再跑（有 requestIdleCallback 就用，超时兜底到 900ms；返回取消函数）。
  *  首屏之后的预取/次要货架都走这里：不跟首帧抢主线程和带宽。 */
@@ -1023,14 +1023,14 @@ export default function Home({ active }: { active: boolean; bottomInset?: number
                 onTouchCancel={() => { heroTouch.current = null; setHeroDragX(0); }}
               >
                 <div className="hg-spotlight-viewport" style={(() => {
-                  const usingBanners = bannerHeroes.length > 0;
-                  /* 3.0.23：hero 高度只由**数据源**决定，不由张数、也不由当前这张图的宽高比决定。
-                     旧实现按 onDimensions 量出来的比例算高度（夹在 0.40–0.64），于是
-                     「3 部 / 8 部」以及轮播到不同比例的 banner 都会把整块改高改矮 ——
-                     这就是真机说的「hero 变窄」。现在固定：官网横幅 16:9（56.25%，桌面 42%），
-                     口碑榜回退 64%（桌面 38%），与 3.0.22 的默认值完全一致，只是不再被逐张图改写。 */
-                  const ratio = usingBanners ? 0.5625 : 0.64;
-                  const ratioLg = usingBanners ? 0.42 : 0.38;
+                  /* 3.0.23：hero 高度是**常量**，只跟容器宽度有关 ——
+                     不随张数变，也不随当前这张图的宽高比变（图片一律 object-fit: cover 裁切）。
+                     官网横幅 16:9（56.25%，宽屏 42%）；口碑榜回退**同一档**，
+                     这样「8 部 / 3 部 / 0 部」三种情况整块高度逐像素相同。
+                     （旧实现按 onDimensions 量到的比例定高，3 部 278.31 / 8 部 250.19，
+                       轮播到不同比例的 banner 还会一格格跳 —— 用户说的「hero 变窄」。） */
+                  const ratio = 0.5625;
+                  const ratioLg = 0.42;
                   return {
                     "--hg-hero-ratio": `${(ratio * 100).toFixed(2)}%`,
                     "--hg-hero-ratio-lg": `${(ratioLg * 100).toFixed(2)}%`,
@@ -1083,8 +1083,12 @@ export default function Home({ active }: { active: boolean; bottomInset?: number
                     })}
                   </div>
                 </div>
-                {heroes.length > 1 && heroes.length <= HERO_PIPS_MAX && (
-                  <div className="hg-spotlight-bars" role="tablist" aria-label="精选焦点切换">
+                {heroes.length > 1 && (
+                  <div
+                    className={`hg-spotlight-bars${heroes.length > HERO_PIPS_COMPACT ? " is-compact" : ""}`}
+                    role="tablist"
+                    aria-label="精选焦点切换"
+                  >
                     {heroes.map((h, i) => (
                       <button key={h.id} type="button" role="tab"
                         className="hg-spotlight-bar"
@@ -1093,15 +1097,6 @@ export default function Home({ active }: { active: boolean; bottomInset?: number
                         aria-label={`焦点推荐 ${i + 1}: ${h.title}`}
                         onClick={() => setHeroIndex(i)} />
                     ))}
-                  </div>
-                )}
-                {/* 张数多（官网一次给 8/10 条）时分段条会挤出容器：换成同高的「3 / 8」计数，
-                    样式沿用原指示行的字号与留白，不新增高亮块、不改变 hero 高度。 */}
-                {heroes.length > HERO_PIPS_MAX && (
-                  <div className="hg-spotlight-count" aria-live="polite">
-                    <span className="hg-spotlight-count-now">{safeHeroIdx + 1}</span>
-                    <span className="hg-spotlight-count-sep">/</span>
-                    <span>{heroes.length}</span>
                   </div>
                 )}
               </div>
