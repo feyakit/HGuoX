@@ -75,19 +75,30 @@ const PROBE_DEAD_FAMILY_LIMIT: usize = 1;
 /// 它有自己的预算闸门（[`ProbeGate::new`]）：走到这一步时全进程的 10 条预算通常
 /// 已经被前面的候选花光了，再借 `ProbeGate::process()` 就等于什么都不做。
 const FORCED_REPROBE_MAX: usize = 8;
-/// 强制重探单条候选的预算：和紧急换线一致（4–7 秒档），不跟首屏抢时间。
-const FORCED_REPROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// 强制重探单条候选的预算（3.0.25：5s → 2s）。
+///
+/// 这一步只在「候选全被拒绝表挡住」时触发，要判的是 refused / TLS 阻断这种秒回的错误；
+/// 5s 会让一次冷启动的最坏耗时变成 2.5s（正常轮）+ 5s（强制轮）＝ 7.5s，用户体感就是
+/// 「点了设置页的重新识别，转好久」。2s × 两批（并发 4 / 总量 8）足够判死也够救活。
+const FORCED_REPROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const MIRROR_CACHE_TTL: Duration = Duration::from_secs(300);
-const MAIN_HEAD_START: Duration = Duration::from_millis(1000);
+/// 3.0.25：一轮自动选线的**总预算**（无可用 last_good 时）。
+/// 以前三段叠加：last-good 串行 2.5s + 发布页最多 12s + 探活 8s —— 冷启动能到二十秒。
+const PICK_BUDGET: Duration = Duration::from_millis(2500);
+/// 3.0.25：发布页最多挡在探活前面多久。拿到镜像就多一批候选，拿不到就用已发出的主域/种子。
+const LISTING_WAIT: Duration = Duration::from_millis(900);
+/// 3.0.25：不等发布页、立刻开探的内置种子条数（每族各一条，见 `warm_seeds`）。
+/// 取 2 是因为「两个不同的族」比「同族两个子域」的成功率高得多，且给发布页镜像留预算。
+const SEED_WARM_MAX: usize = 2;
+/// 3.0.25：预算不够这么多就**不做**强制重探（省得用户点一下白等）。
+const FORCED_REPROBE_MIN: Duration = Duration::from_millis(400);
 const SETTLE_GRACE: Duration = Duration::from_millis(350);
 /// 冷启动「上次成功线路」单独探活的时间预算（3.0.20）。只有 2.5 秒：
 /// 它 24 小时内刚成功过，正常一次握手 1–2 秒；超时就当它挂了走完整流程。
 const LAST_GOOD_PROBE: Duration = Duration::from_millis(2500);
 /// 第一个发布页成功后，再给另一页这么久补齐列表（另一页常常是被污染的，别等它）。
 const MIRROR_GRACE: Duration = Duration::from_millis(2000);
-/// 发布页候选少于这个数就用内置种子补位（种子同样要真探活，不通不入选中）。
-const SEED_MIN: usize = 3;
-/// 内置兜底：已知可用族的前缀。上游换族会失效，所以只当「发布页拉不到」时的最后一道兜底，
+/// 内置兜底（3.0.25 起**每轮都探**，不再等发布页候选够不够 `SEED_MIN`）：已知可用族的前缀。上游换族会失效，所以只当「发布页拉不到」时的最后一道兜底，
 /// 且**不授予凭据信任**（不进 `TRUSTED_MIRRORS`）。
 /// 3.0.14：`huang-guo.pages.dev/publish.js` 现在给的是 `aqkmowihz.cc` / `xxslfswu.cc`
 /// 两族（子域是 19 所高校前缀随机拼）。旧族 dvygahpw/zuxszoix 已经探不通，
@@ -1597,44 +1608,44 @@ fn custom_candidate(current: &str) -> Option<String> {
 
 /// Prefer the real main API when it responds promptly; otherwise fetch cached
 /// mirrors concurrently and settle shortly after the first healthy mirror.
+///
+/// 3.0.25 口径（用户反馈「线路识别怎么这么慢」）：**整轮选线有总预算**，不再是一段段叠加。
+/// 旧链路最坏情况 = last-good 串行探 2.5s → 发布页最多 12s（`PAGE_TIMEOUT`）
+/// → 镜像探活 8s（`AUTO_PROBE_TIMEOUT`），冷启动能到二十秒，首屏一直停在骨架。
+/// 现在：
+///   ① 24h 内成功过的线路**直接采纳**，0 条探针、≤100ms；
+///   ② 没有可用 last_good 时：主域 / 自定义 / 内置种子**立刻并发**探（不等发布页）；
+///   ③ 发布页最多额外等 [`LISTING_WAIT`]，拿到就再补一批镜像候选（同一轮去重）；
+///   ④ 到 [`PICK_BUDGET`] 一定出结果，一条能通的就在 `SETTLE_GRACE` 后收工。
 pub async fn auto_pick() -> Value {
-    /* 3.0.20 冷启动：**上次成功过的线路就是首选**，不再「先撞主域再比一轮」。
-       被墙网络里 5 次冷启动有 4 次靠后面换线才有内容，原因就是这个顺序 ——
-       主域每次都要白等 3~12 秒。现在的顺序：
-         ① base 本来就是 24h 内成功过的那条 → 直接认，零探活；
-         ② 上次成功的不是当前这条 → 只探它（2.5 秒），通了就用，**完全不碰主域**；
-         ③ 它也不通，才进入原来的完整流程（主域 + 发布页镜像 + 种子 + 自定义）。
-       超过 24h 的 last_good 不进 ①②（只在这一轮候选里降级参与），见 load 逻辑。
-       3.0.21：①② 都要先过一遍本地拒绝表 —— 上次成功过但现在被墙的线路，
-       不该因为「它是 last_good」再白等一次。 */
+    let started = tokio::time::Instant::now();
     let current = crate::net::base();
     let usable = |origin: &str| {
         !is_fixed(origin)
             && !crate::line_health::blacklisted(origin)
             && !crate::line_health::blocked(origin)
     };
+    /* ① 上次成功过的线路就是首选 —— **直接采纳，一条探针都不发**。
+       旧实现只认「last_good 与当前 base 是同一条」，否则先串行探它 2.5s（`LAST_GOOD_PROBE`），
+       探不通再从头走完整流程；这段白等就是「识别线路很慢」的第一来源。
+       last_good 真死了也不至于卡住：首屏第一个请求会快速失败并走 `line_failover`
+       （7s 预算、换线），代价远小于「每次冷启动都白等一轮」。 */
     if let Some(last) = crate::line_health::last_good_info().filter(|last| last.fresh()) {
-        if usable(&last.origin) && last.origin == current {
+        if usable(&last.origin) {
+            let reason = if last.origin == current { "last-good-keep" } else { "last-good-adopt" };
+            crate::netlog::pick_done(
+                &crate::netlog::host_of_str(&last.origin),
+                started.elapsed().as_millis(),
+                0,
+                reason,
+            );
             return json!({
                 "base": last.origin, "tier": "last-good", "ms": 0,
-                "reason": "last-good-keep", "candidates": [],
+                "reason": reason, "candidates": [],
             });
         }
     }
     let gate = ProbeGate::process();
-    let mut carried: Vec<Hit> = Vec::new();
-    if let Some(last) = crate::line_health::last_good_info().filter(|last| last.fresh()) {
-        if last.origin != current && usable(&last.origin) {
-            let hit = probe_hit_with("last-good", &last.origin, LAST_GOOD_PROBE, &gate).await;
-            if hit.ok {
-                let mut result = pick_from_hits(std::slice::from_ref(&hit));
-                result["reason"] = json!("last-good-first");
-                return result;
-            }
-            /* 探不通：把这次失败样本带进完整流程（候选明细里能看见它为什么没被选） */
-            carried.push(hit);
-        }
-    }
     /* 主域在拒绝表里就**一个请求都不发**：以前这里要白等 4.5 秒再灌几十条探活。 */
     let main_handle = match crate::line_health::blocked_age(FIXED[0].1) {
         Some(age) => {
@@ -1643,11 +1654,32 @@ pub async fn auto_pick() -> Value {
         }
         None => {
             let gate = gate.clone();
-            tokio::spawn(async move { probe_hit_with("main", FIXED[0].1, AUTO_PROBE_TIMEOUT, &gate).await })
+            let origin = FIXED[0].1.to_string();
+            tokio::spawn(async move { probe_logged("main", origin, PICK_BUDGET, &gate).await })
         }
     };
     let mirrors_handle = tokio::spawn(mirrors_cached());
-    auto_pick_full(main_handle, mirrors_handle, carried, gate).await
+    auto_pick_full(main_handle, mirrors_handle, Vec::new(), gate, started).await
+}
+
+/// 自动选线专用的探活包装：多发一行 `[net] pick probe host=<h> ms=<n> ok|err`。
+///
+/// 只走自动选线（手动测速 / 紧急换线不打这行，免得 `adb logcat -s hguox-net` 被刷屏）——
+/// 用户报「识别慢」时，这一行就是「到底哪条候选、等了多久、通不通」的现场。
+async fn probe_logged(
+    tier: &'static str,
+    origin: String,
+    budget: Duration,
+    gate: &ProbeGate,
+) -> Hit {
+    let started = tokio::time::Instant::now();
+    let hit = probe_hit_with(tier, &origin, budget, gate).await;
+    crate::netlog::pick_probe(
+        &crate::netlog::host_of_str(&origin),
+        started.elapsed().as_millis(),
+        hit.ok,
+    );
+    hit
 }
 
 async fn auto_pick_full(
@@ -1655,52 +1687,69 @@ async fn auto_pick_full(
     mirrors_handle: tokio::task::JoinHandle<Result<Value, String>>,
     mut hits: Vec<Hit>,
     gate: ProbeGate,
+    started: tokio::time::Instant,
 ) -> Value {
-    let mut main_handle = main_handle;
-    let mut main_pending = true;
-
-    tokio::select! {
-        res = &mut main_handle => {
-            main_pending = false;
-            if let Ok(hit) = res {
-                let ok = hit.ok;
-                hits.push(hit);
-                if ok {
-                    mirrors_handle.abort();
-                    return pick_from_hits(&hits);
-                }
-            }
-        }
-        _ = tokio::time::sleep(MAIN_HEAD_START) => {}
-    }
-
-    let listing = match mirrors_handle.await {
-        Ok(res) => res,
-        Err(err) => Err(format!("获取镜像列表失败: {err}")),
-    };
-
-    let mut set = tokio::task::JoinSet::new();
-    /* 3.0.24：这一轮**考虑过的候选**（按优先级：last-good → 自定义 → 发布页镜像 → 种子 →
-       过期的 last-good → 主域）。只用于最后判断「是不是全都被拒了，该强制重探一轮」。 */
+    let deadline = started + PICK_BUDGET;
+    /* 3.0.24：这一轮**考虑过的候选**（按优先级：last-good → 自定义 → 种子 → 发布页镜像 → 主域）。
+       只用于最后判断「是不是全都被拒了，该强制重探一轮」。 */
     let mut considered: Vec<(String, &'static str)> = Vec::new();
-    /* 24h 内的 last-good：被拒绝表挡住时 `auto_pick` 连探都不探，但它至少真通过一次，
-       强制重探必须在第一顺位试它。 */
+    let mut set = tokio::task::JoinSet::new();
+    let mut probes = 1usize; /* 主域那一条已经在 auto_pick 里发出去了 */
+
+    /* 24h 内的 last-good：走到这里说明它被拒绝表挡住了（否则 auto_pick 已经直接采纳）。
+       它至少真通过一次，强制重探必须放在第一顺位。 */
     if let Some(last) = crate::line_health::last_good_info().filter(|last| last.fresh()) {
-        if !is_fixed(&last.origin) && !hits.iter().any(|hit| hit.url == last.origin) {
+        if !is_fixed(&last.origin) {
             consider(&mut considered, [(last.origin, "last-good")]);
         }
     }
-    if main_pending {
-        set.spawn(async move { main_handle.await.ok() });
-    }
-    /* 自定义线路永远先探：发布页列表拿不到（`listing` 是 Err）时它照样要参与，
+    set.spawn(async move { main_handle.await.ok() });
+
+    /* 自定义线路永远先探：发布页列表拿不到时它照样要参与，
        否则「镜像列表抓不到 + 主站不通」会直接把用户的可用自定义线路判死。 */
     if let Some(origin) = custom_candidate(&crate::net::base()) {
         consider(&mut considered, [(origin.clone(), "custom")]);
         let gate = gate.clone();
-        set.spawn(async move { Some(probe_hit_with("custom", &origin, AUTO_PROBE_TIMEOUT, &gate).await) });
+        probes += 1;
+        set.spawn(async move { Some(probe_logged("custom", origin, PICK_BUDGET, &gate).await) });
     }
-    let mut published = 0usize;
+    /* 内置种子：**先只发「每族一条」的前 [`SEED_WARM_MAX`] 条**，不等发布页。
+       以前发布页一慢，连种子都还没探，整轮就在等一个可能 12s 才回来的请求；
+       但一次把 8 条种子全发出去会把全进程 10 条探活预算吃光（发布页镜像一条都轮不上），
+       所以这里的种子只当「发布页没回来时的先头部队」，剩下的等发布页失败/超时再补。 */
+    let seeds = cap_per_family(probe_list(
+        SEED_MIRRORS.iter().map(|origin| origin.to_string()).collect(),
+    ));
+    let mut seed_families: HashSet<String> = HashSet::new();
+    let mut warm_seeds: Vec<String> = Vec::new();
+    let mut late_seeds: Vec<String> = Vec::new();
+    for origin in seeds {
+        if warm_seeds.len() < SEED_WARM_MAX && seed_families.insert(family_of(&origin)) {
+            warm_seeds.push(origin);
+        } else {
+            late_seeds.push(origin);
+        }
+    }
+    consider(&mut considered, warm_seeds.iter().map(|origin| (origin.clone(), "seed")));
+    probes += warm_seeds.len();
+    crate::netlog::pick_start(probes);
+    for origin in warm_seeds {
+        let gate = gate.clone();
+        set.spawn(async move { Some(probe_logged("seed", origin, PICK_BUDGET, &gate).await) });
+    }
+
+    /* ③ 发布页：**有界等待**，不再 `await` 到底。它是冷启动唯一能拿到「当前族」镜像的来源，
+       但一页预算 12s、离线时 13s —— 串在探活前面就是「线路识别慢」的全部来源。
+       等不到就用已经发出的主域/种子；镜像留给失败后的 `line_failover`（那条路径会重新抓）。 */
+    let listing = match tokio::time::timeout(LISTING_WAIT, mirrors_handle).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => Err(format!("获取镜像列表失败: {err}")),
+        Err(_) => Err(format!(
+            "发布页超过 {}ms，本轮只用主域/自定义/种子",
+            LISTING_WAIT.as_millis()
+        )),
+    };
+
     if let Ok(listing) = &listing {
         let items = listing
             .get("items")
@@ -1721,59 +1770,45 @@ async fn auto_pick_full(
             is_trusted_mirror(origin) || cached.contains(origin)
         });
         /* 3.0.21：拒绝表里的镜像不再先撞（全都命中时退回原列表，见 probe_list）。
-           3.0.22-b：再按「每族 ≤2 条」封顶 —— 单一死族的 8 个随机子域不能把预算吃光。 */
-        let candidates = cap_per_family(probe_list(candidates));
-        published = candidates.len();
+           3.0.22-b：再按「每族 ≤2 条」封顶 —— 单一死族的 8 个随机子域不能把预算吃光。
+           3.0.25：**同一轮已经探过的 origin 不再发第二遍**（种子和发布页列表经常重叠）。 */
+        let candidates = cap_per_family(probe_list(candidates))
+            .into_iter()
+            .filter(|origin| !considered.iter().any(|(known, _)| known == origin))
+            .collect::<Vec<_>>();
         consider(&mut considered, candidates.iter().map(|origin| (origin.clone(), "mirror")));
+        probes += candidates.len();
         for origin in candidates {
             let gate = gate.clone();
-            set.spawn(async move {
-                Some(probe_hit_with("mirror", &origin, AUTO_PROBE_TIMEOUT, &gate).await)
-            });
+            set.spawn(async move { Some(probe_logged("mirror", origin, PICK_BUDGET, &gate).await) });
         }
     }
-    /* 发布页拿不到（`listing` 是 Err）或候选太少时，用内置种子兜底。
-       种子同样逐条真探活，不通就不会被选中；也绝不进信任集合。 */
-    if published < SEED_MIN {
-        let seeds = cap_per_family(probe_list(SEED_MIRRORS.iter().map(|origin| origin.to_string()).collect()));
-        consider(&mut considered, seeds.iter().map(|origin| (origin.clone(), "seed")));
-        for origin in seeds {
+    /* 发布页没回来（超时/抓不到）：种子的剩余族现在补上 —— 这时它们就是唯一候选了。 */
+    if !matches!(&listing, Ok(_)) {
+        consider(&mut considered, late_seeds.iter().map(|origin| (origin.clone(), "seed")));
+        probes += late_seeds.len();
+        for origin in late_seeds {
             let gate = gate.clone();
-            set.spawn(async move {
-                Some(probe_hit_with("seed", &origin, AUTO_PROBE_TIMEOUT, &gate).await)
-            });
+            set.spawn(async move { Some(probe_logged("seed", origin, PICK_BUDGET, &gate).await) });
         }
     }
-    /* 3.0.20：上次成功过但已经超过 24h 的线路 —— 只当普通候选，优先级降到
-       发布页镜像之后（网络环境可能早就变了），但比内置种子可信：它至少真通过一次。 */
-    if let Some(last) = crate::line_health::last_good_info().filter(|last| !last.fresh()) {
-        let known = hits.iter().any(|hit| hit.url == last.origin);
-        if !known
-            && !is_fixed(&last.origin)
-            && !crate::line_health::blacklisted(&last.origin)
-            && !crate::line_health::blocked(&last.origin)
-            && last.origin != crate::net::base()
-        {
-            consider(&mut considered, [(last.origin.clone(), "last-good-stale")]);
-            let gate = gate.clone();
-            set.spawn(async move {
-                Some(probe_hit_with("last-good-stale", &last.origin, AUTO_PROBE_TIMEOUT, &gate).await)
-            });
-        }
-    }
-    /* 主域排最后：被墙网络里它最可能是死的，强制重探时先把名额给镜像和种子。
-       它在拒绝表里时这里**一个请求都没发**（见 auto_pick），但强制重探要能重新试它。 */
+    /* 主域排最后：被墙网络里它最可能是死的，强制重探时先把名额给镜像和种子。 */
     consider(&mut considered, [(FIXED[0].1.to_string(), "main")]);
 
+    /* ④ 收：最多到 deadline；探到第一条能通后再给 `SETTLE_GRACE`，够选最快的那条。 */
     let mut settle_deadline: Option<tokio::time::Instant> = None;
     loop {
-        let next = if let Some(deadline) = settle_deadline {
-            tokio::select! {
-                res = set.join_next() => res,
-                _ = tokio::time::sleep_until(deadline) => None,
-            }
-        } else {
-            set.join_next().await
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let until = match settle_deadline {
+            Some(settle) => settle.min(deadline),
+            None => deadline,
+        };
+        let next = tokio::select! {
+            res = set.join_next() => res,
+            _ = tokio::time::sleep_until(until) => None,
         };
         let Some(joined) = next else {
             break;
@@ -1787,23 +1822,41 @@ async fn auto_pick_full(
         }
     }
     set.abort_all();
+
     /* 真机取证：这一轮自动选线实际发了几条探活（`[net] probe used=6/10`）。 */
     note_probe_used();
 
     let mut result = pick_from_hits(&hits);
     /* 3.0.24 改法二：一条都没通，而且**所有候选都在拒绝表里** —— 这不是「网络真的全挂了」，
        而是拒绝表把候选清空了。此时不返回 all-down，强制重探一轮（≤8 条、并发 ≤4），
-       探通一条就切过去（它的拒绝记录在 `probe_hit_forced` 里已被删掉）。 */
+       探通一条就切过去（它的拒绝记录在 `probe_hit_forced` 里已被删掉）。
+       3.0.25：预算不够（正常那一轮已经用掉 2.5s）就跳过，别让一次点击白等 7 秒。 */
     if result["reason"] == "all-down" && all_candidates_denied(&considered_origins(&considered)) {
-        let forced = forced_reprobe(considered).await;
-        let rescued = forced.iter().any(|hit| hit.ok);
-        hits.extend(forced);
-        result = pick_from_hits(&hits);
-        result["forced_reprobe"] = json!(rescued);
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left >= FORCED_REPROBE_MIN {
+            let forced = forced_reprobe(considered).await;
+            let rescued = forced.iter().any(|hit| hit.ok);
+            hits.extend(forced);
+            result = pick_from_hits(&hits);
+            result["forced_reprobe"] = json!(rescued);
+        } else {
+            crate::netlog::forced_reprobe_skipped(left.as_millis());
+        }
     }
     if let Err(error) = listing {
         result["mirror_error"] = json!(error);
     }
+    let reason = result
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("all-down")
+        .to_owned();
+    let host = result
+        .get("base")
+        .and_then(Value::as_str)
+        .map(crate::netlog::host_of_str)
+        .unwrap_or_else(|| "-".to_string());
+    crate::netlog::pick_done(&host, started.elapsed().as_millis(), probes, &reason);
     result
 }
 

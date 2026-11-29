@@ -1400,10 +1400,12 @@
 .hg-spotlight-track {
   display: flex;
   align-items: flex-start;
-  will-change: transform;
+  /* 3.0.25：`will-change` 不再常驻。它会让 8 张 100% 宽的 slide 整天留在合成层里
+     （真机滚动时整块 hero 跟着重合成）；只在真的拖动那几百毫秒里加。 */
   transition: transform 0.52s cubic-bezier(0.22, 1, 0.36, 1);
 }
 .hg-spotlight-track.is-dragging {
+  will-change: transform;
   transition: none;
 }
 .hg-spotlight-slide {
@@ -1430,10 +1432,9 @@
 .ios-button.hg-spotlight.is-portrait > .ios-image > img {
   object-position: center 22%;
 }
-.hg-spotlight-slide[data-active="false"] .ios-button.hg-spotlight > .ios-image > img {
-  transform: scale(1.04);
-  opacity: 0.78;
-}
+/* 3.0.25：非活跃 slide 的 `scale(1.04)` + `opacity .78` 整段删掉。
+   它们只在「滑动进行中」那 0.52s 可见（静止时 slide 在视口外），却让每张非活跃卡
+   各自成为独立合成层并常驻一次 4% 放大的重采样 —— 8 张就是 8 层。静止画面零变化。 */
 .hg-spotlight-veil {
   position: absolute; inset: 0; pointer-events: none;
   background:
@@ -1460,10 +1461,7 @@
   padding-right: 96px;
   transition: transform 0.45s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.38s ease;
 }
-.hg-spotlight-slide[data-active="false"] .hg-spotlight-body {
-  opacity: 0.45;
-  transform: translate3d(0, 6px, 0);
-}
+/* 同上：非活跃卡的文字块也不再单独降透明 + 位移（各自又一层，且只在滑动中可见）。 */
 .hg-spotlight-info { flex: 1; min-width: 0; }
 .hg-spotlight-title {
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;

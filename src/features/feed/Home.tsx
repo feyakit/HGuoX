@@ -63,6 +63,8 @@ const HERO_ROTATE_MS = 6000;
 /* 分段指示条：任何张数都铺横条，超过这个数就按容器宽度压缩每条的槽位（不换成数字、不隐藏）。
    每条仍然占满 44px 高，保证 hero 整块高度与张数无关。 */
 const HERO_PIPS_COMPACT = 5;
+/* 3.0.25：hero 只有「当前 + 前后各 1 张」预加载（8 张时 = 3 张 eager），其余 lazy。 */
+const HERO_EAGER_SPAN = 1;
 
 /** 空闲时再跑（有 requestIdleCallback 就用，超时兜底到 900ms；返回取消函数）。
  *  首屏之后的预取/次要货架都走这里：不跟首帧抢主线程和带宽。 */
@@ -472,19 +474,37 @@ export default function Home({ active }: { active: boolean; bottomInset?: number
     void loadShelves(shelvesAt.current > 0);
   }, [active, tab, items.length, lineEpoch, loadShelves]);
 
-  /* 阶段二：hero 文字补全（banner 只给封面和分数，剧名 / 标签 / 集数要逐条补）。 */
+  /* 阶段二：hero 文字补全（banner 只给封面和分数，剧名 / 标签 / 集数要逐条补）。
+     3.0.25：**不再等 items**（旧守卫 `!items.length` 让「首屏 feed 没回来 / 网络抖一下」
+     的整段时间里永远不补剧名 —— 用户截图里只有 kicker 没有剧名就是这么来的）；
+     失败也不再静默：打一行失败原因，渲染层退回「官网主推」占位 + kicker/副标题。 */
   useEffect(() => {
-    if (!active || tab !== "all" || !items.length) return;
+    if (!active || tab !== "all" || !banners.length) return;
     const missing = banners.filter(b => !(b.title || "").trim()).map(b => b.video_id).slice(0, 10);
     if (!missing.length) return;
     if (detailsAt.current && Date.now() - detailsAt.current < FRESH_GAP_MS) return;
     detailsAt.current = Date.now();
     let alive = true;
+    logLine(`[home] hero text fill start n=${missing.length}/${banners.length}`);
     void api.homeDetails(missing)
-      .then(res => { if (alive && res?.items?.length) mergeBannerText(res.items); })
-      .catch(() => { /* 补不到就保持无剧名：banner 仍有封面和分数，照样可点 */ });
+      .then(res => {
+        if (!alive) return;
+        const rows = res?.items ?? [];
+        if (rows.length) mergeBannerText(rows);
+        const filled = rows.filter(row => ((row.title || "") as string).trim()).length;
+        logLine(`[home] hero text filled n=${filled}/${missing.length}`);
+        if (filled < missing.length) {
+          logLine(`[home] hero text partial missing=${missing.filter(id => !rows.some(row => row.video_id === id && ((row.title || "") as string).trim())).join(",")}`);
+        }
+      })
+      .catch((e: unknown) => {
+        /* 放掉 30s 闸门：下一次 banners 变化（下拉刷新）时允许立刻重试一次，
+           但因为这里不改任何 state，不会自己触发循环。 */
+        detailsAt.current = 0;
+        if (alive) logLine(`[home] hero text fill failed: ${(e as Error)?.message ?? String(e)} — 用 kicker/占位兜底`);
+      });
     return () => { alive = false; };
-  }, [active, tab, items.length, banners, lineEpoch, mergeBannerText]);
+  }, [active, tab, banners, lineEpoch, mergeBannerText]);
 
   useEffect(() => {
     if (!active || tab !== "all" || !items.length) return;
@@ -1043,15 +1063,28 @@ export default function Home({ active }: { active: boolean; bottomInset?: number
                     {heroes.map((h, i) => {
                       const measured = heroRatios[h.id];
                       const isPortrait = measured !== undefined ? measured > 0.85 : bannerHeroes.length === 0;
+                      /* 3.0.25 首屏开销：只有「当前 + 前后各 1 张」eager，其余交给 loading=lazy。
+                         8 张全 eager 时进页要同时抓 8 张 1080×608 并全部解码常驻（约 21MB 显存），
+                         和首屏 feed 抢带宽/主线程 —— 用户说的「太卡」主要来自这里。
+                         距离按环形算：轮播切到第 7 张时第 0 张已经在预热，切过去不会白一下。 */
+                      const ring = heroes.length > 1 ? Math.abs(i - safeHeroIdx) : 0;
+                      const dist = heroes.length > 1 ? Math.min(ring, heroes.length - ring) : 0;
+                      const eager = dist <= HERO_EAGER_SPAN;
+                      /* hero 卡固定 16:9、宽度 = 视口 − 两侧 --space-page(14px)：
+                         把输出像素交给本地代理先缩，别让 1080 宽原图进解码器。 */
+                      const heroCssW = Math.max(200, Math.round(window.innerWidth - 28));
+                      const dpr = Math.min(2, window.devicePixelRatio || 1);
                       return (
                       <div key={h.id} className="hg-spotlight-slide" data-active={String(i === safeHeroIdx)}>
-                        <Button card className={`hg-spotlight${isPortrait ? " is-portrait" : ""}`} aria-label={`${h.title} 详情`}
+                        <Button card className={`hg-spotlight${isPortrait ? " is-portrait" : ""}`} aria-label={`${h.title || "官网主推"} 详情`}
                           tabIndex={i === safeHeroIdx ? 0 : -1}
                           onClick={() => openSeries(h.id)}>
-                          <Img src={h.cover} eager alt="" onDimensions={(w, ht) => {
-                            const r = ht / w;
-                            setHeroRatios(prev => (prev[h.id] && Math.abs(prev[h.id] - r) < 0.01 ? prev : { ...prev, [h.id]: r }));
-                          }} />
+                          <Img src={h.cover} eager={eager}
+                            w={Math.round(heroCssW * dpr)} h={Math.round(heroCssW * dpr * 0.5625)}
+                            onDimensions={bannerHeroes.length ? undefined : (w, ht) => {
+                              const r = ht / w;
+                              setHeroRatios(prev => (prev[h.id] && Math.abs(prev[h.id] - r) < 0.01 ? prev : { ...prev, [h.id]: r }));
+                            }} />
                           <span className="hg-spotlight-veil" aria-hidden="true" />
                           <span className="hg-spotlight-top">
                             <span className="hg-spotlight-kicker">
@@ -1061,16 +1094,16 @@ export default function Home({ active }: { active: boolean; bottomInset?: number
                           </span>
                           <span className="hg-spotlight-body">
                             <span className="hg-spotlight-info">
-                              <span className="hg-spotlight-title">{h.title}</span>
-                              {/* 剧名还没补全时（banner 只带封面）只留封面 + 播放键，
-                                  不显示「更新至 0 集」这种假信息；补全到了再原地补上。 */}
-                              {!!h.title && (
-                                <span className="hg-spotlight-sub">
-                                  {h.tags?.length ? h.tags.slice(0, 3).join(" · ") : "精选剧集"}
-                                  {" · "}
-                                  {h.is_finished ? `全 ${h.episode_count || h.total_episodes || "?"} 集` : `更新至 ${h.episode_count ?? "?"} 集`}
-                                </span>
-                              )}
+                              {/* 真拿不到剧名时才退占位：不许把整块留白（用户 3.0.25 截图） */}
+                              <span className="hg-spotlight-title">{h.title || "官网主推"}</span>
+                              {/* 副标题跟着 kicker 一起出现：有标签用标签，没有就是「精选剧集」；
+                                  集数只在真的有集数时写，绝不显示「更新至 0 集」这种假信息。 */}
+                              <span className="hg-spotlight-sub">
+                                {h.tags?.length ? h.tags.slice(0, 3).join(" · ") : "精选剧集"}
+                                {h.episode_count > 0 || h.total_episodes
+                                  ? ` · ${h.is_finished ? `全 ${h.episode_count || h.total_episodes || "?"} 集` : `更新至 ${h.episode_count || "?"} 集`}`
+                                  : ""}
+                              </span>
                             </span>
                           </span>
                         </Button>
@@ -1094,7 +1127,7 @@ export default function Home({ active }: { active: boolean; bottomInset?: number
                         className="hg-spotlight-bar"
                         data-on={String(i === safeHeroIdx)}
                         aria-selected={i === safeHeroIdx}
-                        aria-label={`焦点推荐 ${i + 1}: ${h.title}`}
+                        aria-label={`焦点推荐 ${i + 1}: ${h.title || "官网主推"}`}
                         onClick={() => setHeroIndex(i)} />
                     ))}
                   </div>

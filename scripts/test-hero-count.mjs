@@ -71,6 +71,9 @@ const pullToRefresh = async (page, cdp) => {
 
 const geom = (s) => (s && { x: s.x, y: s.y, w: s.w, h: s.h, radius: s.radius });
 const sameGeom = (a, b) => !!a && !!b && a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h;
+/* 卡片 x 是 track 位移的函数：自动轮播每 6s 切一次、过渡 0.52s，快照正好落在这 520ms 里
+   就会读到「滑动中」的 x（尺寸其实没变）。尺寸验收只比 y/w/h/圆角，x 单独记。 */
+const sameCard = (a, b) => !!a && !!b && a.y === b.y && a.w === b.w && a.h === b.h;
 
 const openCase = async ({ banners, delay = 0, titles = false }) => {
   const page = await browser.newPage({ viewport: VIEWPORT, deviceScaleFactor: 1, userAgent: UA, hasTouch: true, isMobile: true });
@@ -231,8 +234,8 @@ try {
     { card8: c8.before.card, card3: c3.before.card, r8: c8.before.cardRadius, r3: c3.before.cardRadius });
 
   for (const [name, c] of Object.entries(results.cases)) {
-    check(`${name}：下拉刷新前后外框逐像素不变`, sameGeom(geom(c.before.shell), geom(c.afterRefresh.shell)) && sameGeom(geom(c.before.card), geom(c.afterRefresh.card)),
-      { before: geom(c.before.shell), after: geom(c.afterRefresh.shell) });
+    check(`${name}：下拉刷新前后外框逐像素不变`, sameGeom(geom(c.before.shell), geom(c.afterRefresh.shell)) && sameCard(c.before.card, c.afterRefresh.card),
+      { before: geom(c.before.shell), after: geom(c.afterRefresh.shell), cardBefore: c.before.card, cardAfter: c.afterRefresh.card });
     check(`${name}：无横向溢出`, c.afterRefresh.docScrollW <= c.afterRefresh.innerW, { doc: c.afterRefresh.docScrollW, vw: c.afterRefresh.innerW });
   }
 
