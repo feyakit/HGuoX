@@ -1470,7 +1470,7 @@ fn considered_origins(items: &[(String, &'static str)]) -> Vec<String> {
 /// 同一个 origin 在镜像/种子两处都出现时不该被算两次。
 fn consider(considered: &mut Vec<(String, &'static str)>, items: impl IntoIterator<Item = (String, &'static str)>) {
     for (origin, tier) in items {
-        if !considered.iter().any(|(known, _)| known == origin) {
+        if !considered.iter().any(|(known, _)| known == &origin) {
             considered.push((origin, tier));
         }
     }
@@ -2572,6 +2572,51 @@ mod tests {
         let planned = forced_reprobe_plan(messy);
         assert_eq!(planned.len(), 1, "{planned:?}");
         assert_eq!(planned[0], ("https://thu.x.cc".to_string(), "mirror"));
+    }
+
+    /// 3.0.24：`consider` 按 origin 保序去重（同一 origin 在镜像/种子两处都出现时不该算两次），
+    /// `all_candidates_denied` 正是靠它数「这轮考虑过几条」。
+    ///
+    /// 这条用例锁住 3.0.24 让 main 编译不过的那处比较：`known` 是 `&String`（迭代借用），
+    /// `origin` 是 owned `String`，`&String == String` 没有 `PartialEq` 实现（rustc E0277）。
+    /// 改成 `known == &origin`（与同文件 `remember_verified` 的写法一致）后两边都是引用。
+    #[test]
+    fn consider_dedupes_by_origin_and_keeps_the_first_tier() {
+        let mut considered: Vec<(String, &'static str)> = Vec::new();
+        /* 命中分支：同一个 origin 第二次出现（先镜像后种子）不该被算成两条 */
+        consider(
+            &mut considered,
+            [
+                ("https://thu.same.cc".to_string(), "mirror"),
+                ("https://pku.same.cc".to_string(), "mirror"),
+            ],
+        );
+        consider(
+            &mut considered,
+            [
+                ("https://thu.same.cc".to_string(), "seed"),
+                ("https://zju.other.cc".to_string(), "seed"),
+            ],
+        );
+
+        let origins = considered_origins(&considered);
+        assert_eq!(
+            origins,
+            vec![
+                "https://thu.same.cc".to_string(),
+                "https://pku.same.cc".to_string(),
+                "https://zju.other.cc".to_string(),
+            ],
+            "同一 origin 只留一条，且保持先到的顺序"
+        );
+        assert_eq!(considered[0].1, "mirror", "先到的 tier 不被后到的覆盖");
+        assert_eq!(considered[2].1, "seed", "新 origin 照常追加");
+
+        /* 未命中分支也要走通：全新 origin 必须真的进列表，否则「考虑过」会少算 */
+        let mut single: Vec<(String, &'static str)> = Vec::new();
+        consider(&mut single, [("https://main.example.cc".to_string(), "main")]);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].0, "https://main.example.cc");
     }
 
     fn hit(url: &str, ok: bool, ms: u64) -> Hit {
