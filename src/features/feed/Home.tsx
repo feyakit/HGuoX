@@ -493,6 +493,7 @@ export default function Home({ active }: { active: boolean; bottomInset?: number
         if (rows.length) mergeBannerText(rows);
         const filled = rows.filter(row => ((row.title || "") as string).trim()).length;
         logLine(`[home] hero text filled n=${filled}/${missing.length}`);
+        if (filled === 0) detailsAt.current = 0;
         if (filled < missing.length) {
           logLine(`[home] hero text partial missing=${missing.filter(id => !rows.some(row => row.video_id === id && ((row.title || "") as string).trim())).join(",")}`);
         }
@@ -1072,7 +1073,9 @@ export default function Home({ active }: { active: boolean; bottomInset?: number
                       const eager = dist <= HERO_EAGER_SPAN;
                       /* hero 卡固定 16:9、宽度 = 视口 − 两侧 --space-page(14px)：
                          把输出像素交给本地代理先缩，别让 1080 宽原图进解码器。 */
-                      const heroCssW = Math.max(200, Math.round(window.innerWidth - 28));
+                      const vw = typeof window !== "undefined" ? window.innerWidth : 390;
+                      const heroCssW = Math.max(200, Math.round(vw - (vw > 640 ? 220 : 28)));
+                      const heroRatio = vw >= 720 ? 0.42 : 0.5625;
                       const dpr = Math.min(2, window.devicePixelRatio || 1);
                       return (
                       <div key={h.id} className="hg-spotlight-slide" data-active={String(i === safeHeroIdx)}>
@@ -1080,7 +1083,7 @@ export default function Home({ active }: { active: boolean; bottomInset?: number
                           tabIndex={i === safeHeroIdx ? 0 : -1}
                           onClick={() => openSeries(h.id)}>
                           <Img src={h.cover} eager={eager}
-                            w={Math.round(heroCssW * dpr)} h={Math.round(heroCssW * dpr * 0.5625)}
+                            w={Math.round(heroCssW * dpr)} h={Math.round(heroCssW * dpr * heroRatio)}
                             onDimensions={bannerHeroes.length ? undefined : (w, ht) => {
                               const r = ht / w;
                               setHeroRatios(prev => (prev[h.id] && Math.abs(prev[h.id] - r) < 0.01 ? prev : { ...prev, [h.id]: r }));

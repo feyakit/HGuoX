@@ -536,7 +536,9 @@ export const api = {
     const result = await invoke<{ cleared: number; base: string; switched: boolean; previous: string;
       pick?: { reason?: string; forced_reprobe?: boolean } }>("reset_line_denies");
     clearApiReadCache();
-    if (result?.switched) window.dispatchEvent(new Event("hg:line-changed"));
+    if (result?.switched || (result?.base && (result?.cleared ?? 0) > 0)) {
+      window.dispatchEvent(new Event("hg:line-changed"));
+    }
     return result;
   },
 
