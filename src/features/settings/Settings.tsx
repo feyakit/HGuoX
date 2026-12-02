@@ -1,6 +1,10 @@
 import { Button, SegmentedControl, Surface, TextArea } from "../../shared/ui/ios/controls";
 import { useEffect, useRef, useState } from "react";
-import { api, APP_VERSION, hostOf, isMobile, logLine, type UpdateInfo } from "../../shared/api/api";
+import { listen } from "@tauri-apps/api/event";
+import {
+  api, APP_VERSION, formatBytes, hostOf, isAndroid, isIos, isMobile, logLine, UPDATE_PROGRESS_EVENT,
+  type UpdateInfo, type UpdateProgress,
+} from "../../shared/api/api";
 import { isBalanceVolumeSupported } from "../playback/balanceVolume";
 import { useStore, type Tab } from "../../shared/model/store";
 import { middleEllipsis } from "../../shared/lib/textFit";
@@ -16,6 +20,17 @@ import { copyPlaybackLog, initPlaybackLog, setPlaybackLog, tracePlayback, usePla
 import { formatNetDiag, shortVerdict } from "../../shared/diagnostics/netDiagReport";
 import { copyText } from "../../shared/lib/clipboard";
 import { IBack, IBoltF, IBroom, IClapper, IFileText, IHome, IInfo, ILockF, IList, ILink, ILogout, IRefresh, ISparkF, ISun, IVolMute, IVol } from "../../shared/ui/icons";
+
+/** Tauri 的 `Err` 过来是**字符串**，不是 Error：`e.message` 会是 undefined。
+ *  升级链路要靠 `update_xxx:` 前缀分流（取消 / 校验失败 / 网络），所以统一在这里取文案。 */
+/** 只取数字部分（MB，1 位小数）：进度里要和总大小拼成 `6.7/12.3 MB`。 */
+const mbValue = (bytes: number) => (bytes / (1024 * 1024)).toFixed(1);
+
+const errText = (error: unknown, fallback: string) => {
+  if (typeof error === "string" && error.trim()) return error;
+  const message = (error as Error | undefined)?.message;
+  return message || fallback;
+};
 
 /* 设置页：7 组平铺（播放 / 内容偏好 / 网络 / 本地数据 / 播放诊断 / 账号 / 关于）
  *
@@ -39,8 +54,15 @@ export default function Settings({ onBack }: { onBack: () => void; wide: boolean
   const [clearing, setClearing] = useState(false);
   const [checking, setChecking] = useState(false);
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
+  /** 弹窗开关与 update 分开：下载中途失败后 update 还留着，用户点行就能重试，不用重查 */
+  const [updateOpen, setUpdateOpen] = useState(false);
   /** 应用内更新进行到哪一步（空串=没在更新） */
   const [updating, setUpdating] = useState("");
+  /** 3.1.1 应用内升级：当前阶段 + 已下字节（只在「检查更新」行的 sub 槽展示） */
+  const [phase, setPhase] = useState<"idle" | "downloading" | "installing" | "need_permission">("idle");
+  const [progress, setProgress] = useState<{ downloaded: number; total: number } | null>(null);
+  /** 用户点了取消：进度事件与下载结果一路上都要认这个标志，避免「取消后又弹已下载完」 */
+  const cancelWanted = useRef(false);
   const playbackLog = usePlaybackLog();
   const [copyingLog, setCopyingLog] = useState(false);
   const [diagnosing, setDiagnosing] = useState(false);
@@ -92,18 +114,18 @@ export default function Settings({ onBack }: { onBack: () => void; wide: boolean
     setChecking(true);
     try {
       const info = await api.checkUpdate();
-      if (info.has_update) setUpdate(info);
-      else toast(`已是最新版本 v${info.current}`, "ok");
+      if (info.has_update) { setUpdate(info); setUpdateOpen(true); }
+      else { setUpdate(null); toast(`已是最新版本 v${info.current}`, "ok"); }
     } catch (e) {
-      toast((e as Error).message || "检查更新失败", "info");
+      toast(errText(e, "检查更新失败"), "info");
     } finally {
       setChecking(false);
     }
   };
-  /** 更新：用系统浏览器打开下载页，由系统/浏览器完成下载与安装。
+  /** 更新：桌面临时仍用系统浏览器打开下载页。
    *
-   * 不再自己下载 APK 并调安装器 —— 那条路在安卓上要额外过 FileProvider
-   * 与「安装未知应用」授权，失败点多，体验并不比浏览器好。
+   * 安卓从 3.1.1 起改成应用内下载 + 系统安装器（见 startInAppUpdate）；
+   * 这里保留的是「iOS / 桌面」的旧路径 —— iOS 受系统限制不能自装，只能提示 + 打开下载页。
    */
   const doUpdate = async () => {
     if (!update) return;
@@ -119,7 +141,135 @@ export default function Settings({ onBack }: { onBack: () => void; wide: boolean
     }
   };
 
+  /* ── 应用内升级（仅 Android，3.1.1） ─────────────────────
+   * 状态与进度都塞进「检查更新」这一行已有的两个槽（标题 / sub），不新起卡片、
+   * 不改行高、不动图标与右侧版本号：
+   *   有待装版本 → 标题「检查更新」      sub「下载并安装（12.3 MB）」
+   *   下载中     → 标题「下载中 54%」   sub「6.7/12.3 MB · 点此取消」
+   *   装包中     → 标题「检查更新」      sub「正在打开系统安装器…」
+   *   待授权     → 标题「检查更新」      sub「允许安装后点此继续」
+   * 失败一律 toast（人话），原始错误码进 debug.log，不塞进行里把行撑开。 */
+  const [apkPath, setApkPath] = useState("");
+  const startInAppUpdate = async () => {
+    const asset = update?.asset;
+    if (!asset?.url) return;
+    cancelWanted.current = false;
+    setUpdateOpen(false);       /* 关掉弹窗：进度在行内看 */
+    setPhase("downloading");
+    setProgress({ downloaded: 0, total: asset.size ?? 0 });
+    const unlisten = await listen<UpdateProgress>(UPDATE_PROGRESS_EVENT, (event) => {
+      if (!mounted.current || cancelWanted.current) return;
+      setProgress({ downloaded: event.payload.downloaded, total: event.payload.total });
+    }).catch(() => null);
+    try {
+      const file = await api.updateDownload(asset.url, asset.size ?? undefined, asset.sha256 ?? undefined);
+      if (!mounted.current || cancelWanted.current) return;
+      setApkPath(file.path);
+      setPhase("installing");
+      await installApk(file.path);
+    } catch (e) {
+      if (!mounted.current) return;
+      const message = errText(e, "下载失败");
+      setPhase("idle");
+      setProgress(null);
+      logLine(`[update] 应用内升级失败 → ${message}`);
+      /* Rust 侧的错误码（`update_xxx:` 前缀）翻成人话；码本身进 debug.log 留证。 */
+      const code = message.split(":", 1)[0];
+      if (code === "update_cancelled") toast("已取消下载", "info");
+      else if (code === "update_size_mismatch" || code === "update_sha256_mismatch") {
+        toast("安装包校验不通过（大小或指纹不符），已删除，请重试", "info");
+      } else if (code === "update_not_apk") toast("下载到的不是安装包，已删除", "info");
+      else if (code === "update_network") toast("下载中断，请检查网络后重试", "info");
+      else if (code === "update_http") toast("下载地址暂时不可用，请稍后重试", "info");
+      else if (code === "update_path") toast("保存安装包失败（存储空间不足？）", "info");
+      else if (code === "unsupported_platform") toast("这个平台不支持应用内安装", "info");
+      else toast("下载失败，请稍后重试", "info");
+      /* 失败后把弹窗放回来：里面有「下载地址」，连不上 GitHub 时可以复制到浏览器兜底。
+         取消不弹（用户主动停的，别再糊一脸界面）。 */
+      if (code !== "update_cancelled") setUpdateOpen(true);
+      /* 半成品由 Rust 侧删；这里再兜一次，防止 .part 残留占空间。 */
+      void api.updateCleanup();
+    } finally {
+      if (unlisten) unlisten();
+    }
+  };
+
+  /** 把下好的包交给系统安装器；没授权时 Rust 会打开设置页并回 need_permission。 */
+  const installApk = async (path: string) => {
+    try {
+      const result = await api.updateInstall(path);
+      if (!mounted.current) return;
+      if (result?.status === "need_permission") {
+        setPhase("need_permission");
+        toast("已打开「安装未知应用」设置：允许 HGuoX 安装后回来点「继续安装」", "info");
+        return;
+      }
+      setPhase("idle");
+      setProgress(null);
+      setUpdate(null);
+      setUpdateOpen(false);
+      toast("已打开系统安装界面，按提示完成更新", "ok");
+    } catch (e) {
+      if (!mounted.current) return;
+      setPhase("idle");
+      setProgress(null);
+      toast(errText(e, "拉起安装器失败"), "info");
+    }
+  };
+
+  /** 「检查更新」行的唯一入口：按当前状态分流（重查 / 下载 / 取消 / 继续安装）。 */
+  const onUpdateRowClick = () => {
+    if (phase === "downloading") {
+      cancelWanted.current = true;
+      setProgress(null);
+      setPhase("idle");
+      void api.updateCancel();
+      toast("已取消下载", "info");
+      return;
+    }
+    if (phase === "need_permission" && apkPath) {
+      setPhase("installing");
+      void installApk(apkPath);
+      return;
+    }
+    if (inAppUpdate) {
+      void startInAppUpdate();
+      return;
+    }
+    void checkUpdate();
+  };
+
   const lineHost = lineBase ? hostOf(lineBase) : "";
+
+  /* 「检查更新」行 / 弹窗按钮共用的派生值：能不能应用内装、多大、进行到哪。 */
+  const inAppUpdate = !!update?.has_update && isAndroid && !!update?.asset?.url;
+  const updateSize = update?.asset?.size ?? 0;
+  const updatePercent = progress && progress.total > 0
+    ? Math.min(100, Math.floor((progress.downloaded / progress.total) * 100))
+    : 0;
+  /* 文案宽度是按 360dp 手机量过的（sub 可用 158px、弹窗按钮可用 137px）：
+     「下载中 54%」进标题，「6.7/12.3 MB · 点此取消」进 sub —— 两处都能整行放下，
+     不换行、不省略。带全角括号的「下载并安装（12.3 MB）」在弹窗按钮里会折成两行，
+     所以按钮只写动作，大小放到弹窗正文里（见下面的「安装包 …」）。 */
+  const updateSub = phase === "downloading"
+    ? (() => {
+        /* 只给总大小带单位：`6.7/12.3 MB`。两个都带 MB 会多出 3 个字，整行被省略号吃掉「点此取消」。 */
+        const total = progress?.total ? formatBytes(progress.total) : "";
+        const got = total ? mbValue(progress?.downloaded ?? 0) : (formatBytes(progress?.downloaded ?? 0) || "0 KB");
+        return `${total ? `${got}/${total}` : got} · 点此取消`;
+      })()
+    : phase === "installing"
+      ? "正在打开系统安装器…"
+      : phase === "need_permission"
+        ? "允许安装后点此继续"
+        : update?.has_update
+          ? inAppUpdate
+            ? `下载并安装${updateSize ? `（${formatBytes(updateSize)}）` : ""}`
+            : "有新版本可下载"
+          : "对比 GitHub Release";
+  const updateTitle = phase === "downloading"
+    ? `下载中 ${updatePercent}%`
+    : checking ? "正在检查更新…" : "检查更新";
 
   return (
     <div className="ios-page ios-settings-page hg-canvas absolute inset-0 flex flex-col">
@@ -311,11 +461,11 @@ export default function Settings({ onBack }: { onBack: () => void; wide: boolean
           )}
 
           <SettingsGroup title="关于">
-            <SettingsRow icon={<ISparkF size={16} />} title={checking ? "正在检查更新…" : "检查更新"}
-              sub={update?.has_update ? "有新版本可下载" : "对比 GitHub Release"}
-              disabled={checking}
+            <SettingsRow icon={<ISparkF size={16} />} title={updateTitle}
+              sub={updateSub}
+              disabled={checking || phase === "installing"}
               right={{ kind: "value", value: update?.has_update ? `v${update.latest}` : undefined }}
-              onClick={checkUpdate} />
+              onClick={onUpdateRowClick} />
             <SettingsRow icon={<IInfo size={16} />} title="关于 HGuoX" sub="版本、许可与项目地址"
               right={{ kind: "value", value: `v${APP_VERSION}` }} onClick={() => setAbout(true)} />
           </SettingsGroup>
@@ -416,7 +566,7 @@ export default function Settings({ onBack }: { onBack: () => void; wide: boolean
         </div>
       </Modal>
 
-      <Modal label="发现新版本" open={!!update?.has_update} onClose={() => setUpdate(null)} width={392}>
+      <Modal label="发现新版本" open={!!update?.has_update && updateOpen} onClose={() => setUpdateOpen(false)} width={392}>
         <div className="p-5">
           <div className="text-[16px] font-bold text-on">发现新版本</div>
           <p className="text-[12px] text-mut mt-1.5">
@@ -426,12 +576,18 @@ export default function Settings({ onBack }: { onBack: () => void; wide: boolean
           {!!update?.notes && (
             <Surface className="mt-3 max-h-[180px] scroll-y rounded-(--r-sm) bg-s2 p-3 text-[12px] text-mut whitespace-pre-wrap leading-relaxed">{update.notes}</Surface>
           )}
+          {isIos && (
+            <p className="text-[12px] text-mut mt-2.5 leading-relaxed">iOS 需手动安装：点「前往下载」打开下载页，按页面提示完成安装（系统不允许应用内自装）。</p>
+          )}
+          {inAppUpdate && (
+            <p className="text-[12px] text-mut mt-2.5 leading-relaxed">安装包 {formatBytes(updateSize) || "未知大小"} · 下载后自动校验并安装</p>
+          )}
           <div className="flex gap-2 mt-4">
-            <Button onClick={() => setUpdate(null)} disabled={!!updating}
+            <Button onClick={() => setUpdateOpen(false)} disabled={!!updating}
               className="flex-1 h-9 rounded-(--r-ctl) bg-s3 text-[14px] text-on/80 pressable disabled:opacity-60">稍后</Button>
-            <Button onClick={() => void doUpdate()} disabled={!!updating}
+            <Button onClick={() => { if (inAppUpdate) void startInAppUpdate(); else void doUpdate(); }} disabled={!!updating}
               className="flex-1 h-9 rounded-(--r-ctl) bg-primary text-[14px] font-semibold text-on-primary pressable disabled:opacity-60">
-              {updating || "前往下载"}
+              {updating || (inAppUpdate ? "下载并安装" : "前往下载")}
             </Button>
           </div>
           <details className="text-[12px] text-mut mt-2.5"><summary className="py-3 cursor-pointer">下载地址</summary><p className="break-all select-text">{update?.url}</p></details>

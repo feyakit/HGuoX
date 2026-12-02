@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- FileProvider 的路径白名单（3.1.1 应用内升级）。
+     只放应用内升级会用到的那两个目录，别的目录一律不授出。Rust 侧 updater.rs 写入
+     `app_cache_dir()/updates`（拿不到就退 `app_local_data_dir()/updates`），所以这里要
+     同时覆盖「带包名后缀」和「不带」两种形态：Tauri 的文档说 app_cache_dir 解析成
+     `cacheDir/<bundle id>`，而 android 实现里默认分支直接返回平台给的 getCacheDir()。
+     两边都列一遍，升级逻辑就不依赖这个细节；FileProvider 会自己挑包含目标文件的那个根。
+       cache-path  → Context.getCacheDir()
+       files-path  → Context.getFilesDir()（app_cache_dir 拿不到时的兜底目录）
+     这份文件在仓库里的被跟踪位置是 src-tauri/android/res/xml/file_paths.xml，
+     由 scripts/inject-android-plugin.mjs 拷进生成的安卓工程（src-tauri/gen 是 gitignore 的）。 -->
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <cache-path name="updates" path="updates/" />
+    <cache-path name="updates_app" path="com.dusk.player/updates/" />
+    <files-path name="updates_files" path="updates/" />
+    <files-path name="updates_files_app" path="com.dusk.player/updates/" />
+</paths>
