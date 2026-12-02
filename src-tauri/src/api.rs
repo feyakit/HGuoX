@@ -578,23 +578,32 @@ pub async fn check_update() -> Result<Value, String> {
         }
     };
 
-    // 顺手把「这个平台该下哪个包」挑出来，前端好直接应用内更新
+    // 顺手把「这个平台该下哪个包」挑出来，前端好直接应用内更新。
+    // 3.1.1：连 `size` 与 `digest`（sha256）一起带出去 —— 应用内下载要用它们做校验。
     let assets = v.get("assets").and_then(Value::as_array).cloned().unwrap_or_default();
     let asset = assets
         .iter()
         .filter_map(|a| {
             let name = a.get("name").and_then(Value::as_str)?;
             let url = a.get("browser_download_url").and_then(Value::as_str)?;
-            Some((name.to_string(), url.to_string()))
+            let size = a.get("size").and_then(Value::as_u64);
+            let digest = a.get("digest").and_then(Value::as_str);
+            Some((name.to_string(), url.to_string(), size, digest.map(str::to_string)))
         })
-        .filter(|(n, _)| asset_rank(n) > 0)
-        .max_by_key(|(n, _)| asset_rank(n));
+        .filter(|(n, ..)| asset_rank(n) > 0)
+        .max_by_key(|(n, ..)| asset_rank(n));
     Ok(json!({
         "current": current,
         "latest": latest,
         "tag": tag,
         "has_update": !latest.is_empty() && is_newer(&latest, &current),
-        "asset": asset.map(|(name, url)| json!({ "name": name, "url": url })),
+        "asset": asset.map(|(name, url, size, digest)| json!({
+            "name": name,
+            "url": url,
+            /* 应用内下载的校验依据；老 release 没有 digest 就只有 size */
+            "size": size,
+            "sha256": digest.as_deref().and_then(|d| crate::updater::normalize_sha256(Some(d))),
+        })),
         "url": html,
         "name": v.get("name").and_then(|x| x.as_str()).unwrap_or(""),
         "published_at": v.get("published_at").and_then(|x| x.as_str()).unwrap_or(""),
@@ -1999,6 +2008,20 @@ mod tests {
         assert!(!is_newer("v0.9.9", "1.0.1"));
         assert!(!is_newer("", "1.0.1"));
     }
+    /// 3.1.1 验收口径：低于 / 等于 / 高于远端三种都判对（应用内升级只在「高于」时才出按钮）。
+    #[test]
+    fn update_compare_three_cases() {
+        /* 低于远端（有更新） */
+        assert!(is_newer("3.1.1", "3.1.0"));
+        /* 等于远端（无更新） */
+        assert!(!is_newer("3.1.0", "3.1.0"));
+        /* 高于远端（用户在测试版 / 预发布，不许提示「升级」到更旧的包） */
+        assert!(!is_newer("3.1.0", "3.1.1"));
+        /* 位数不同也要对：3.10 > 3.9 */
+        assert!(is_newer("3.10.0", "3.9.9"));
+        assert!(!is_newer("3.9.9", "3.10.0"));
+    }
+
     /// tag 不是纯版本号：`hgfix-1.2.1-r5` 整串拿去比会从第一位判负（`hgfix-1` 解析成 0），
     /// 结果就是「永远没有新版本」。所以先抠出 `x.y.z` 再比。
     #[test]

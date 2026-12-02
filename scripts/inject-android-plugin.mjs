@@ -51,6 +51,28 @@ const walk = (dir) => {
 };
 walk(srcRoot);
 
+/* res/ 也要一起注入：FileProvider 的路径白名单（res/xml/file_paths.xml）在这里。
+ * 镜像 src-tauri/android/res/** 到 app/src/main/res/**，同样幂等覆盖。 */
+const resSrc = join(srcRoot, "res");
+const resDest = join(repoRoot, "src-tauri", "gen", "android", "app", "src", "main", "res");
+if (existsSync(resSrc)) {
+  const walkRes = (dir) => {
+    for (const entry of readdirSync(dir)) {
+      const from = join(dir, entry);
+      if (statSync(from).isDirectory()) {
+        walkRes(from);
+        continue;
+      }
+      const to = join(resDest, relative(resSrc, from));
+      mkdirSync(dirname(to), { recursive: true });
+      copyFileSync(from, to);
+      console.log("[android-plugin] " + relative(repoRoot, from) + " → " + relative(repoRoot, to));
+      copied += 1;
+    }
+  };
+  walkRes(resSrc);
+}
+
 if (!copied) {
   console.error("[android-plugin] src-tauri/android/ 里没有 .kt/.java，什么都没注入");
   process.exit(1);

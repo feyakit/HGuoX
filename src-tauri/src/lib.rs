@@ -29,6 +29,7 @@ mod playback_log;
 mod proxy;
 mod search_hot;
 mod session;
+mod updater;
 
 use api::Api;
 use tauri::Manager;
@@ -84,6 +85,8 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         /* 安卓系统转屏（Kotlin OrientationPlugin）。desktop/iOS 上是空插件。 */
         .plugin(orientation::plugin())
+        /* 安卓应用内升级（Kotlin UpdaterPlugin）。desktop/iOS 上是空插件。 */
+        .plugin(updater::plugin())
         .plugin(
             tauri_plugin_opener::Builder::new()
                 .open_js_links_on_click(false)
@@ -129,6 +132,10 @@ pub fn run() {
             // macOS 主窗口在此创建：先按系统红绿灯尺寸算出居中位置（见 macos_titlebar.rs）
             #[cfg(target_os = "macos")]
             macos_titlebar::create_main_window(app)?;
+            /* 3.1.1：上次下载的安装包在装完之后没人用了，启动时清掉
+               （留到安装器读是因为 ACTION_VIEW 之后系统才开始拷文件）。 */
+            #[cfg(target_os = "android")]
+            updater::purge_cache(app.handle());
             Ok(())
         })
         .plugin(
@@ -249,6 +256,11 @@ pub fn run() {
             api::proxy_set,
             api::proxy_test,
             api::check_update,
+            updater::update_download,
+            updater::update_cancel,
+            updater::update_cleanup,
+            updater::update_install,
+            updater::update_install_permission,
             api::open_url,
             api::set_orientation,
             api::set_text_interaction,

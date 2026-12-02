@@ -91,6 +91,45 @@ activityTag = /android:windowSoftInputMode\s*=/.test(activityTag)
 if (activityTag !== activity[0]) manifest = manifest.replace(activity[0], activityTag);
 if (manifest !== manifestBefore) writeFileSync(found.manifest, manifest);
 
+/* ---------- 4. 应用内升级（3.1.1） ----------
+   REQUEST_INSTALL_PACKAGES：装 APK 时系统会查这条，缺了 startActivity 直接
+   SecurityException（「没有权限请求安装应用」）。
+   FileProvider：私有目录里的 file:// 从 API 24 起系统一律拒绝，必须换 content:// URI。
+   authority 用 `${applicationId}.fileprovider`（gradle 会替换），与 Kotlin 里
+   `packageName + ".fileprovider"` 一致；路径白名单是 res/xml/file_paths.xml
+   （由 inject-android-plugin.mjs 从 src-tauri/android/res 拷进去）。 */
+const INSTALL_PERMISSION = "android.permission.REQUEST_INSTALL_PACKAGES";
+if (!manifest.includes(`android:name="${INSTALL_PERMISSION}"`)) {
+  manifest = manifest.replace(
+    /<application\b/,
+    `<uses-permission android:name="${INSTALL_PERMISSION}" />\n    <application`
+  );
+}
+if (!manifest.includes('androidx.core.content.FileProvider')) {
+  manifest = manifest.replace(
+    /<\/application>/,
+    `    <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="\${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+    </application>`
+  );
+}
+if (manifest !== manifestBefore) writeFileSync(found.manifest, manifest);
+
+const installOk = manifest.includes(`android:name="${INSTALL_PERMISSION}"`);
+const providerOk = /android:authorities="\$\{applicationId\}\.fileprovider"/.test(manifest);
+console.log(`[android-manifest] REQUEST_INSTALL_PACKAGES ${installOk ? "✓" : "✗"}, FileProvider ${providerOk ? "✓" : "✗"}`);
+if (!installOk || !providerOk) {
+  console.error("[android-manifest] 应用内升级所需的权限 / provider 没补上（AndroidManifest.xml 结构变了？）");
+  process.exit(1);
+}
+
 const imeOk = /android:windowSoftInputMode="adjustResize"/.test(manifest);
 const sdkOk = new RegExp(`targetSdk(?:Version)?\\s*[=:(]\\s*${TARGET_SDK}\\b`).test(gradle);
 const backupOk = /android:allowBackup="false"/.test(manifest) && /android:fullBackupContent="false"/.test(manifest);

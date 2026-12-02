@@ -550,13 +550,41 @@ export const api = {
   /* 更新检查：对比 GitHub Release 的 tag */
   checkUpdate: () => call<UpdateInfo>("check_update"),
   openUrl: (url: string) => call<void>("open_url", { url }),
+
+  /* 应用内升级（3.1.1，仅 Android）：流式下载 → 校验 → 拉系统安装器。
+     下载不走 call()：它带失败换线重试与读缓存，对 30MB 的二进制下载都是错的。
+     进度由 Rust 侧 `hg:update-progress` 事件推（见 UPDATE_PROGRESS_EVENT）。 */
+  updateDownload: (url: string, size?: number, sha256?: string) =>
+    invoke<{ path: string; bytes: number; sha256: string }>("update_download", {
+      url,
+      size: size ?? null,
+      sha256: sha256 ?? null,
+    }),
+  updateCancel: () => invoke<void>("update_cancel"),
+  updateCleanup: () => invoke<void>("update_cleanup").catch(() => {}),
+  updateInstall: (path: string) => invoke<{ status: string }>("update_install", { path }),
+  updateInstallPermission: () => invoke<{ granted: boolean }>("update_install_permission"),
+};
+
+/* ── 应用内升级事件 ─────────────────────────────────────── */
+
+/** Rust `updater::PROGRESS_EVENT` 与这里必须同名。 */
+export const UPDATE_PROGRESS_EVENT = "hg:update-progress";
+export type UpdateProgress = { downloaded: number; total: number; done: boolean };
+
+/** 字节 → 「12.3 MB」（设置页行内进度与按钮文案共用，只有这一种写法）。 */
+export const formatBytes = (bytes: number) => {
+  if (!bytes || bytes <= 0) return "";
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 1) return `${mb.toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 };
 
 /* ── 更新检查 ───────────────────────────────────────────── */
 
 export type UpdateInfo = {
   /** 当前平台对应的安装包；没有就是这次 release 没给本平台出包 */
-  asset?: { name: string; url: string } | null;
+  asset?: { name: string; url: string; size?: number | null; sha256?: string | null } | null;
   current: string;
   latest: string;
   tag?: string;
