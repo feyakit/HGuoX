@@ -6,6 +6,9 @@ export const STORAGE_KEYS = {
   autoLine: "hguox_auto_line",
   /* 手动选过的线路 = 「本次优先」，不关自动选线（见 docs/线路策略.md） */
   linePreferred: "hguox_line_preferred",
+  /* 播放页画面模式（cover 铺满 / contain 留边）。只存**用户手动选**的值，
+     没选过时不写盘 —— 默认按片源比例算，见 features/playback/fitMode.ts */
+  fitMode: "hguox_fit_mode_v1",
 } as const;
 
 /** 封面色链路用的额外键（不属于上游 STORAGE_KEYS 的命名空间） */
@@ -23,6 +26,8 @@ const LEGACY_KEYS: Record<StorageKey, string[]> = {
   hguox_swipe_ep_v2: [legacyKey("swipe_ep_v2"), "hghub_swipe_ep_v2"],
   hguox_auto_line: [legacyKey("auto_line"), "hg.autoLine"],
   hguox_line_preferred: [],
+  /* 3.1.2 新增键：没有旧名字要迁移（键名带 _v1，将来改名再填这里） */
+  hguox_fit_mode_v1: [],
 };
 
 /** 新键优先；确认旧数据已写入新键后才删除旧键。存储写入失败仍可读取旧数据。 */

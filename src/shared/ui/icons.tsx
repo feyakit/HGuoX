@@ -93,6 +93,18 @@ export const IStarF = S(<path d="m12 2.8 2.8 5.7 6.3.9c.6.1.9.9.4 1.3l-4.5 4.4 1
 export const ICommentF = S(<path d="M12 2.8c5.4 0 9.8 3.9 9.8 8.8s-4.4 8.8-9.8 8.8c-.9 0-1.8-.1-2.6-.3-1.2 1-2.9 1.8-5 1.9-.5 0-.8-.5-.5-.9.8-1.1 1.3-2.3 1.4-3.5C3.4 16 2.2 13.9 2.2 11.6c0-4.9 4.4-8.8 9.8-8.8Z" />, true);
 export const IComment = S(<path d="M12 3.4c5 0 9.2 3.6 9.2 8.2S17 19.8 12 19.8c-.9 0-1.8-.1-2.6-.3-1.1 1-2.7 1.7-4.6 1.8.7-1 1.2-2.2 1.3-3.4-2-1.5-3.3-3.6-3.3-6.1 0-4.6 4.2-8.4 9.2-8.4Z" />);
 export const IExpand = S(<><path d="M8.5 3.5H3.5v5" /><path d="M15.5 3.5h5v5" /><path d="M8.5 20.5h-5v-5" /><path d="M15.5 20.5h5v-5" /></>);
+/* 播放页右栏「画面模式」两态（3.1.2）：同一块外框代表屏幕，框内画法区分两种贴合——
+   左右外扩箭头 = 铺满裁切（cover）；上下两条信箱线 = 适应留边（contain）。
+   线宽/端点与右栏其他图标一致（S 默认 2/round），不引图片资源。 */
+export const IFitFill = S(<>
+  <rect x="3.2" y="4.6" width="17.6" height="14.8" rx="2.2" />
+  <path d="M10.2 12H6.4" /><path d="m8.3 9.9-2.1 2.1 2.1 2.1" />
+  <path d="M13.8 12h3.8" /><path d="m15.7 9.9 2.1 2.1-2.1 2.1" />
+</>);
+export const IFitAdapt = S(<>
+  <rect x="3.2" y="4.6" width="17.6" height="14.8" rx="2.2" />
+  <path d="M4.6 8.4h14.8" /><path d="M4.6 15.6h14.8" />
+</>);
 export const ICompress = S(<><path d="M3.5 8.5h5v-5" /><path d="M20.5 8.5h-5v-5" /><path d="M3.5 15.5h5v5" /><path d="M20.5 15.5h-5v5" /></>);
 export const IBack = S(<path d="m14.5 5-7 7 7 7" strokeWidth={2.4} />);
 export const IChevR = S(<path d="m9.5 5 7 7-7 7" />);
