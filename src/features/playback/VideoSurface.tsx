@@ -9,6 +9,7 @@ import { mediaErrorMessage } from "./mediaErrors";
 import { mediaHost, mediaResource, usePlayerDiagnostics } from "../../shared/diagnostics/playbackDiagnostics";
 import { observeHls } from "../../shared/diagnostics/hlsDiag";
 import { usePlaybackActivity } from "./usePlaybackActivity";
+import { usePlaybackSignal } from "../../shared/model/playbackSignal";
 import { useProxyPlaybackRecovery } from "./useProxyPlaybackRecovery";
 import { createHlsRecovery, type HlsRecovery } from "./hlsRecovery";
 
@@ -82,6 +83,9 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
   const { trace, requestSeek } = usePlayerDiagnostics(videoRef, hlsRef, { ...diagnosticContext, active, resource: mediaResource(src) });
   const activity = usePlaybackActivity(videoRef, hlsRef, { active, autoPlay, src, trace });
   const proxyRecovery = useProxyPlaybackRecovery(videoRef, src, activity, trace);
+  /* 3.1.1：把「真的在放」这件事报给 playbackSignal，autoLine 靠它决定
+     「线路全部不可用」要不要弹（正在播就只写日志）。 */
+  usePlaybackSignal(videoRef, active);
 
   useEffect(() => {
     const v = videoRef.current;

@@ -229,11 +229,14 @@ try {
     await page.waitForFunction(() => window.lineSelectionFixture.base === "https://mirror-one.fixture.invalid" && window.lineSelectionSnapshot.ready);
     await page.evaluate(() => { window.lineSelectionFixture.autoMode = "all-down"; });
     const before = await page.evaluate(() => ({ base: window.lineSelectionFixture.base, changes: window.lineSelectionFixture.lineChanged, epoch: window.lineSelectionSnapshot.lineEpoch }));
+    /* 3.1.1：连续两轮 all-down 才提示（第 1 轮只写日志 streak=1）。 */
+    await page.evaluate(() => window.lineSelectionControls.pickLine("fixture-all-down", true));
+    assert.equal(await page.getByText("网络不可用，请检查网络或代理", { exact: true }).count(), 0);
     await page.evaluate(() => window.lineSelectionControls.pickLine("fixture-all-down", true));
     const after = await page.evaluate(() => ({ base: window.lineSelectionFixture.base, changes: window.lineSelectionFixture.lineChanged, epoch: window.lineSelectionSnapshot.lineEpoch }));
     assert.deepEqual(after, before);
-    await page.getByText("线路全部不可用，请检查网络或代理", { exact: true }).waitFor();
-    report.passed.push("All-down automatic selection keeps the existing line and content epoch and reports failure instead of a successful switch");
+    await page.getByText("网络不可用，请检查网络或代理", { exact: true }).waitFor();
+    report.passed.push("All-down automatic selection keeps the existing line and content epoch and reports failure instead of a successful switch (only after two consecutive all-down rounds, 3.1.1)");
     await context.close();
   }
 

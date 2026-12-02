@@ -383,15 +383,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
    * 只说一次（60s 节流）——巡检本身 10s 一轮，不节流会一直弹。
    * 以前这种情况会悄悄切到 `.ai`（接口全 404），用户只看到「加载失败」，
    * 根本不知道是网络的事。
+   *
+   * 3.1.1 起分两种文案（`detail.kind`，由 autoLine 判）：
+   *   - `retrying`：有候选能连上但全被拒/超时 ——「线路连不上，正在自动重试」；
+   *   - `offline`（缺省，兼容裸 Event）：一条都连不上 ——「网络不可用，请检查网络或代理」。
+   * 事件本身只在「连续两轮 all-down」且**当前没在播放**时才会来（见 autoLine.ts），
+   * 所以播放中不会被这条打扰。
    */
   useEffect(() => {
     let last = 0;
-    const onDown = () => {
+    const onDown = (e: Event) => {
       const now = Date.now();
       if (now - last < 60_000) return;
       last = now;
+      const kind = (e as CustomEvent<{ kind?: string } | undefined>).detail?.kind;
+      const msg = kind === "retrying" ? "线路连不上，正在自动重试" : "网络不可用，请检查网络或代理";
       const id = ++toastSeq.current;
-      setToasts((t) => [...t.slice(-2), { id, msg: "线路全部不可用，请检查网络或代理", icon: "info" }]);
+      setToasts((t) => [...t.slice(-2), { id, msg, icon: "info" }]);
       window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 3600);
     };
     window.addEventListener("hg:line-down", onDown);
