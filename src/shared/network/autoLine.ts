@@ -6,6 +6,7 @@
  * 判定逻辑在 linePolicy.ts（纯函数），这里只负责取数、落库和派事件。 */
 import { api, hostOf, logLine, setNetObserver } from "../api/api";
 import { tracePlayback } from "../diagnostics/playbackDiagnostics";
+import { isPlaybackActive } from "../model/playbackSignal";
 import { readStorage, STORAGE_KEYS } from "../storage/storage";
 import { decideLine } from "./linePolicy";
 import { migrateLegacyAutoLine, normalizeBase, readPreferredLine } from "./linePreference";
@@ -31,6 +32,8 @@ let timer = 0;
 let step = 0;
 let downStreak = 0;
 let failStreak = 0;
+/** 连续「全部不可用」的探测轮数（3.1.1）：第 1 轮只记日志，第 2 轮才提示；任何一轮有 ok 就清零。 */
+let allDownStreak = 0;
 let lastPickAt: number | null = null;
 let cancellation: Promise<void> = Promise.resolve();
 /** 当前生效线路（用于判断「失败的这一条是不是用户的偏好」） */
@@ -108,11 +111,33 @@ export async function pickLine(reason: string, force = false, preferredDown = fa
       .join(",");
     if (result.pick.reason === "all-down") {
       down = true;
-      logLine(`[line] auto(${reason}) all-down, keep ${hostOf(result.base)} | ${candidates}`);
-      tracePlayback("line.allDown", { reason, line: hostOf(result.base), candidates });
-      window.dispatchEvent(new Event("hg:line-down"));
+      /* 3.1.1 两条闸门，顺序不能反：
+         ① 正在看片 → 什么都不弹。探活探的是 API 域名，跟正在播的媒体 CDN 不是同一条链路
+            （3.1.0 用户真机：画面在动，toast 在弹）。播放中的 all-down 也不计入连续计数：
+            否则「刚看完一集」的那一刻，会把播放期间攒的次数一次性兑现成一发提示。
+         ② 没在播 → 连续第 2 轮 all-down 才派事件；任何一轮有 ok（走到下面）就清零。 */
+      if (isPlaybackActive()) {
+        allDownStreak = 0;
+        logLine(`[line] all-down suppressed (playing) reason=${reason} keep=${hostOf(result.base)} | ${candidates}`);
+        tracePlayback("line.allDown", { reason, line: hostOf(result.base), candidates, streak: 0, suppressed: "playing" });
+        return;
+      }
+      allDownStreak += 1;
+      /* 文案分场景：有候选能连上（TCP/TLS 通了）但一个都没通过探活 = 被拒/超时，
+         后端还在自动换线重试；一条都连不上 = 真没网 / 代理坏了。 */
+      const kind: "retrying" | "offline" = result.pick.candidates.some((c) => c.reachable && !c.ok) ? "retrying" : "offline";
+      if (allDownStreak < 2) {
+        logLine(`[line] all-down streak=${allDownStreak} reason=${reason} keep=${hostOf(result.base)} | ${candidates}`);
+        tracePlayback("line.allDown", { reason, line: hostOf(result.base), candidates, streak: allDownStreak, suppressed: "streak" });
+        return;
+      }
+      logLine(`[line] all-down streak=${allDownStreak} notify=${kind} reason=${reason} keep=${hostOf(result.base)} | ${candidates}`);
+      tracePlayback("line.allDown", { reason, line: hostOf(result.base), candidates, streak: allDownStreak, notify: kind });
+      window.dispatchEvent(new CustomEvent("hg:line-down", { detail: { kind } }));
       return;
     }
+    /* 这一轮探活有 ok（走到这里说明 reason 不是 all-down）→ 连续计数清零 */
+    allDownStreak = 0;
     /* 偏好优先：后端选出的未必是用户想要的（见 docs/线路策略.md） */
     const preferred = readPreferredLine();
     const plan = decideLine({
@@ -266,13 +291,14 @@ function attach() {
     // line and let a fresh health check evaluate the new route after settling.
     failStreak = 0;
     downStreak = 0;
+    allDownStreak = 0;
     step = 0;
     lastPickAt = null;
     schedule(RECHECK_MS);
   });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") stopTimer();
-    else { downStreak = 0; step = 0; void check("visible"); }
+    else { downStreak = 0; allDownStreak = 0; step = 0; void check("visible"); }
   });
   schedule(HEALTH_STEPS[0]);
 }

@@ -50,6 +50,7 @@
     "test:storage-migration": "node scripts/test-storage-migration.mjs",
     "test:line-selection": "node scripts/test-line-selection.mjs",
     "test:line-session-keep": "node scripts/test-line-session-keep.mjs",
+    "test:line-down-toast": "node scripts/test-line-down-toast.mjs",
     "test:network-settings": "node scripts/test-network-settings.mjs",
     "test:coldstart": "node scripts/test-coldstart.mjs",
     "test:firstscreen-dup": "node scripts/test-firstscreen-dup.mjs",
