@@ -31,7 +31,9 @@ import {
 } from "./playerGestures";
 import {
   IBack, IBoltF, IChevR, IChevronDown, IChevronUp, IClose, ICommentF, IExpand, IFileText, IGlobe, IHeart, IHeartF,
+  IFitAdapt, IFitFill,
   IList, ILockF, IPauseF, IPlayF, ISearch, IStar, IStarF, IVertSwap, IVol, IVolMute } from "../../shared/ui/icons";
+import { FIT_MODE_LABEL, readFitChoice, resolveFitMode, saveFitChoice, toggleFitMode, type FitMode } from "./fitMode";
 import { EndCard } from "./EndCard";
 import { SeekHint } from "./SeekHint";
 import { useEndPool } from "./useEndPool";
@@ -849,7 +851,9 @@ export default function EpisodePlayer({ videoIds, startIndex = 0, title = "", mo
   const cinemaBar = useFadeMount(!isDesktop && !fs && (scrubbing || !clean));
   const actionRail = useFadeMount(!fs && !clean && !isDesktop);
   /* 右侧竖排的热区高 44、间距 14（横屏 10）：整组高度 = n×44 + (n-1)×gap，
-     锚点 58% 要的是「整组中心」，所以往上挪半高（见下面 top 的注释）。 */
+     锚点 58% 要的是「整组中心」，所以往上挪半高（见下面 top 的注释）。
+     **半高只按 3.1.1 的三颗算**（点赞/收藏/评论），3.1.2 新加的「画面模式」接在末位
+     向下长 —— 原三颗的 x/y/w/h 逐像素不变，锚定机制也不动。 */
   const railItems = (kind === "video" ? 1 : 0) + 2;
   const railGap = vpLandscape ? 10 : 14;
   const railCenterOffset = (railItems * 44 + Math.max(0, railItems - 1) * railGap) / 2;
@@ -858,6 +862,14 @@ export default function EpisodePlayer({ videoIds, startIndex = 0, title = "", mo
      所以「全屏观看」入口不会先闪一下再消失；未知宽高一律按竖版处理（不显入口）。 */
   const landscapeVideo = videoSize.w > 0 && videoSize.h > 0 && videoSize.w > videoSize.h;
   const srcAspect = landscapeVideo ? videoSize.h / videoSize.w : 0;
+  /* 3.1.2 画面模式（用户可切）：cover 铺满 / contain 留边。
+     · 存储里只有**用户手动选过**的值（readFitChoice 返回 null = 没选过），
+       没选过时按片源比例取默认（竖版源竖屏 = 铺满，其余留边），与 3.1.1 观感一致；
+     · 桌面端不接这一套（那套播放器的 fit 一直是 contain），范围只到移动端；
+     · 切集/切剧不重置：choice 只在点按钮时变，进页面时读一次存储。 */
+  const [fitChoice, setFitChoice] = useState<FitMode | null>(() => readFitChoice());
+  const immersiveStage = fs || vpLandscape;
+  const fitMode: FitMode = isDesktop ? "contain" : resolveFitMode(fitChoice, portraitVideo, immersiveStage);
   /* 横屏全屏切集时新一段还没有解码帧、横屏舞台尚未旋转；旧逻辑会立刻按竖屏锚点弹一次，
      等舞台旋转后 ToastHost 又弹一次，看着像弹了两遍（上游 PR #191）。全屏下先把集数提示
      暂存，等新片真正播起来（尺寸已测到 + playingKey 跟上）再弹一次；竖屏/桌面即时弹。
@@ -892,6 +904,16 @@ export default function EpisodePlayer({ videoIds, startIndex = 0, title = "", mo
 
   /* 竖屏快捷胶囊：仅双指放大后显示「还原」按钮，横屏视频不再在竖屏下弹「铺满」裁切提示 */
   const capsuleOn = !fs && !clean && !isDesktop && zoom.s > 1.05;
+
+  /* 右栏「画面模式」按钮：cover ↔ contain。写盘（下次进播放页/切集切剧都沿用）+ 播放提示槽
+     报当前模式（复用 playback-hint，不新建槽）。用户手动选过之后不再被片源比例覆盖。 */
+  const toggleFit = () => {
+    const next = toggleFitMode(fitMode);
+    setFitChoice(next);
+    saveFitChoice(next);
+    logLine(`[fit] mode=${next} id=${curId} ep=${curEp} src=${videoSize.w}x${videoSize.h} landscape=${immersiveStage}`);
+    toast(FIT_MODE_LABEL[next], "info", ACTION_TOAST_SLOT);
+  };
 
   /* ── 上下划切集 ──────────────────────────────────────────
    * 「上下划切集」开启时，播放区 overlay 的 touch-action 是 none，
@@ -2249,8 +2271,9 @@ export default function EpisodePlayer({ videoIds, startIndex = 0, title = "", mo
                   diagnosticContext={{ active: active && !tagMenu && !showHoldGuide, view: mode, kind, video_id: curId, episode: curEp }}
                   volume={volume} rate={effRate}
                   measurementKey={measurementKey}
-                  /* 竖屏 9:16 片源只在**竖屏非全屏**时铺满消黑边；全屏（系统已横过来）一律 contain 不裁切 */
-                  fit={isDesktop ? "contain" : (portraitVideo && !fs && !vpLandscape) ? "cover" : "contain"}
+                  /* 画面贴合：用户选过就一律按用户选（全屏横屏下同样生效），没选过才按
+                     片源比例取默认 —— 竖版源只在**竖屏舞台**铺满消黑边，横过来之后默认留边不裁切。 */
+                  fit={fitMode}
                   /* 黑边里的观感交给微光效果（上游 PR #192 移植）：从当前画面采样色晕铺在黑边，
                      我们原来那套「封面虚化 hg-lb-blur」已删除，避免两套并存。 */
                   ambientGlow={ambientGlow} balanceVolume={!isDesktop && balanceVolume}
@@ -2261,7 +2284,7 @@ export default function EpisodePlayer({ videoIds, startIndex = 0, title = "", mo
                     if (key !== measurementKey || !isCurrentPlayback()) return false;
                     setVsize((prev) => (prev.key === key && prev.scope === sizeScope && prev.w === w && prev.h === h ? prev : { key, scope: sizeScope, w, h }));
                     /* 真机取证：片源真实宽高（用户报"画面被压成窄横条"时，先看这里是不是 3.5:1） */
-                    logLine(`[play] size id=${curId} ep=${curEp} ${w}x${h} fit=${portraitVideo ? "cover" : "contain"}`);
+                    logLine(`[play] size id=${curId} ep=${curEp} ${w}x${h} fit=${fitMode}${fitChoice ? " (user)" : ""}`);
                     return true;
                   }}
                   onPlaying={() => { if (isCurrentPlayback()) { setPaused(false); setWaiting(false); setErr(""); setSeriesEnded(false); setPlayingKey(playKey); setHoldFrame(false); } }}
@@ -2430,7 +2453,7 @@ export default function EpisodePlayer({ videoIds, startIndex = 0, title = "", mo
                   </div>
                 </div>
               )}
-              {/* 右侧操作栏（移动端）：点赞 / 收藏 / 评论 / 更多（3.0.13）
+              {/* 右侧操作栏（移动端）：点赞 / 收藏 / 评论（3.0.13）+ 画面模式（3.1.2，接在末位）
                   颜色写死不跟主题走：浅色主题下这些字必须仍是白色。
                   · 3.0.13 删掉「全屏」—— 入口统一到视频下方「全屏观看」那行，右上不再有第二颗；
                   · 整组垂直锚定在画面 58% 处（居中偏下，拇指好够），距右边缘 = 右安全区 + 12；
@@ -2465,6 +2488,20 @@ export default function EpisodePlayer({ videoIds, startIndex = 0, title = "", mo
                     <ICommentF size={24} className="hg-ink hg-ov-shadow" />
                     <span className="text-[12px] hg-ink-2 hg-ov-shadow tabular-nums leading-none">{fmt(commentCount)}</span>
                   </Button>
+                  {/* 3.1.2「画面模式」：竖版源默认铺满、横版源默认留边，点一下在两者间切换并记住。
+                     热区 44×44、图标 26（与点赞同档），不带文字标签 —— 加标签会把整组高度撑破锚点。
+                     图文帖（kind=post）没有视频画面可贴合，不渲染这颗。 */}
+                  {kind === "video" && (
+                  <Button onClick={toggleFit}
+                    data-hg-control="fit-mode"
+                    aria-label={fitMode === "cover" ? "画面模式：全屏铺满，点击切换为适应留边" : "画面模式：适应留边，点击切换为全屏铺满"}
+                    title={FIT_MODE_LABEL[fitMode]}
+                    className="w-11 h-11 flex flex-col items-center justify-center gap-0.5 pressable">
+                    {fitMode === "cover"
+                      ? <IFitFill size={26} className="hg-ink hg-ov-shadow" />
+                      : <IFitAdapt size={26} className="hg-ink hg-ov-shadow" />}
+                  </Button>
+                  )}
                 </div>
               )}
 
