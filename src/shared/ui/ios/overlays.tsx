@@ -2,7 +2,7 @@ import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef,
 import { createPortal } from "react-dom";
 import { Button } from "./controls";
 import { registerOverlayBack } from "../../lib/back";
-import { logLine } from "../../api/api";
+import { logLine, platform } from "../../api/api";
 
 type Layer = { token: symbol; ancestors: symbol[]; element: HTMLElement; panel: HTMLElement; previous: HTMLElement | null; lastFocus: HTMLElement | null };
 const LayerContext = createContext<symbol[]>([]);
@@ -49,13 +49,15 @@ function syncBackground() {
   }
   layers.forEach((layer, index) => layer.element.style.setProperty("--ios-overlay-order", String(index)));
   if (!top) { backgroundObserver?.disconnect(); backgroundObserver = null; return; }
-  if (!backgroundObserver) {
-    backgroundObserver = new MutationObserver(records => {
-      const parents = new Set<Node>();
-      for (let element = topLayer()?.element.parentElement; element; element = element.parentElement) parents.add(element);
-      if (records.some(record => parents.has(record.target))) syncBackground();
-    });
-    backgroundObserver.observe(document.body, { childList: true, subtree: true });
+  if (!backgroundObserver) backgroundObserver = new MutationObserver(() => syncBackground());
+  /* 只沿 portal 的祖先链逐层看「直接子节点」变更，不再 document.body + subtree。
+     原来弹层打开期间整页任何 DOM 变动（卡片挂载、shimmer 写 dataset、图片 decode 后
+     改属性）都会唤醒回调：先走一遍祖先链算 Set，再全量重算所有层的 order / inert。
+     真机上表现为「弹层一开，背后视频就掉帧」。层结构变化只可能发生在这条链的直接
+     子节点上，所以这么收窄功能等价、唤醒次数趋近于零。 */
+  backgroundObserver.disconnect();
+  for (let element = top.element.parentElement; element; element = element.parentElement) {
+    backgroundObserver.observe(element, { childList: true });
   }
 }
 
@@ -201,7 +203,7 @@ function DialogFrame({ open, onClose, children, kind, width, label, z, avoidNati
   if (!mounted) return null;
   return createPortal(
     <LayerContext.Provider value={descendants}>
-      <div ref={ref} className={`ios-overlay ios-overlay-${kind} ${open ? "is-open" : "is-closing"} ${z ?? ""}`}
+      <div ref={ref} className={`ios-overlay ios-overlay-${kind} plat-${platform} ${open ? "is-open" : "is-closing"} ${z ?? ""}`}
         onFocusCapture={event => {
           // React autoFocus can run before this frame's layout effect.
           if (!layers.some(layer => layer.token === token) && event.relatedTarget instanceof HTMLElement
