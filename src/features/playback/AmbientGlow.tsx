@@ -35,49 +35,88 @@ export default function AmbientGlow({ videoRef, active }: {
     let frameHandle = 0;
     let fallbackTimer = 0;
     let lastDraw = 0;
-    let rendered = 0;
+    let drawn = 0;
+
+    const stopFallback = () => {
+      if (fallbackTimer) {
+        window.clearInterval(fallbackTimer);
+        fallbackTimer = 0;
+      }
+    };
 
     const draw = (force = false) => {
-      if (disposed || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
+      if (disposed || document.hidden || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
+      /* 暂停/播完时画面不再变化：继续按 4Hz 回读视频纹理只会白烧 GPU 和电。
+         由 seeked/loadeddata 触发的强制采样仍然执行，暂停时拖进度条色晕会跟着更新。 */
+      if (!force && (video.paused || video.ended)) return;
       const now = performance.now();
       if (!force && now - lastDraw < SAMPLE_INTERVAL_MS) return;
       lastDraw = now;
       try {
         context.drawImage(video, 0, 0, SAMPLE_WIDTH, SAMPLE_HEIGHT);
-        rendered += 1;
-        canvas.dataset.frames = String(rendered);
+        drawn += 1;
+        /* 只在首帧写一次 dataset：每帧写属性会唤醒挂在 body 上的 MutationObserver
+           （弹层背景同步），把渲染开销从 canvas 放大到整页。 */
+        if (drawn === 1) canvas.dataset.frames = "1";
       } catch {
         /* 跨域污染的源采不了样：直接停掉采样，播放器照常可用 */
         disposed = true;
+        stopFallback();
+      }
+    };
+
+    const hasRvfc = typeof video.requestVideoFrameCallback === "function";
+
+    /* rVFC 自己只在有新帧时回调，没有定时器可管；没有 rVFC 的 WebView 才用 interval，
+       并且必须跟着 play/pause/ended/visibilitychange 启停。 */
+    const syncFallback = () => {
+      if (disposed || hasRvfc) return;
+      if (document.hidden || video.paused || video.ended) {
+        stopFallback();
+      } else if (!fallbackTimer) {
+        fallbackTimer = window.setInterval(() => draw(), SAMPLE_INTERVAL_MS);
       }
     };
 
     const schedule = () => {
-      if (disposed) return;
-      if (video.requestVideoFrameCallback) {
-        frameHandle = video.requestVideoFrameCallback(() => {
-          draw();
-          schedule();
-        });
-        return;
-      }
-      fallbackTimer = window.setInterval(() => draw(), SAMPLE_INTERVAL_MS);
+      if (disposed || !hasRvfc) return;
+      frameHandle = video.requestVideoFrameCallback!(() => {
+        draw();
+        schedule();
+      });
     };
 
-    const drawNow = () => draw(true);
+    const drawNow = () => {
+      draw(true);
+      syncFallback();
+    };
+    const onVisibility = () => {
+      if (!document.hidden) draw(true);
+      syncFallback();
+    };
+
     video.addEventListener("loadeddata", drawNow);
+    video.addEventListener("play", syncFallback);
     video.addEventListener("playing", drawNow);
+    video.addEventListener("pause", syncFallback);
+    video.addEventListener("ended", syncFallback);
     video.addEventListener("seeked", drawNow);
+    document.addEventListener("visibilitychange", onVisibility);
     draw(true);
     schedule();
+    syncFallback();
 
     return () => {
       disposed = true;
       if (frameHandle && video.cancelVideoFrameCallback) video.cancelVideoFrameCallback(frameHandle);
-      if (fallbackTimer) window.clearInterval(fallbackTimer);
+      stopFallback();
       video.removeEventListener("loadeddata", drawNow);
+      video.removeEventListener("play", syncFallback);
       video.removeEventListener("playing", drawNow);
+      video.removeEventListener("pause", syncFallback);
+      video.removeEventListener("ended", syncFallback);
       video.removeEventListener("seeked", drawNow);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [active, videoRef]);
 

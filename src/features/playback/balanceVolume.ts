@@ -30,6 +30,10 @@ type Chain = {
   timer: number;
   resetTimer: number;
   enabled: boolean;
+  disposed: boolean;
+  onPlay: () => void;
+  onStop: () => void;
+  onLoadStart: () => void;
   initialized: boolean;
   levelDb: number | null;
   lastGainDb: number;
@@ -65,6 +69,10 @@ const LIMITER_CEIL_DB = -1.5;
 const PEAK_MARGIN_DB = 1;
 
 const chains = new WeakMap<HTMLVideoElement, Chain>();
+/* An element can only ever have one MediaElementAudioSourceNode per context:
+   calling createMediaElementSource twice throws InvalidStateError, which used to
+   leave the chain permanently "unsupported" after a re-attach. */
+const sourceNodes = new WeakMap<AudioContext, WeakMap<HTMLVideoElement, MediaElementAudioSourceNode>>();
 const wanted = new WeakMap<HTMLVideoElement, boolean>();
 const pending = new WeakMap<HTMLVideoElement, () => void>();
 const pendingSource = new WeakMap<HTMLVideoElement, () => void>();
@@ -181,7 +189,7 @@ function resetAnalysis(chain: Chain) {
 }
 
 function tick(chain: Chain) {
-  if (!chain.enabled || chain.ctx.state !== "running" || chain.video.paused || chain.video.seeking) return;
+  if (chain.disposed || !chain.enabled || chain.ctx.state !== "running" || chain.video.paused || chain.video.seeking) return;
   if (chain.video.muted || chain.video.volume <= 0) return;
 
   const volumeDb = 20 * Math.log10(chain.video.volume);
@@ -233,11 +241,12 @@ function tick(chain: Chain) {
 }
 
 function startTimer(chain: Chain) {
-  if (chain.timer) return;
+  if (chain.timer || chain.disposed) return;
   chain.timer = window.setInterval(() => tick(chain), AGC_INTERVAL_MS);
 }
 
 function enableChain(chain: Chain) {
+  if (chain.disposed) return;
   chain.enabled = true;
   if (suspendTimer) {
     window.clearTimeout(suspendTimer);
@@ -338,8 +347,40 @@ function attach(video: HTMLVideoElement, ctx: AudioContext) {
   }
   clearPending(video);
 
+  let chain: Chain | null = null;
+  const onPlay = () => {
+    const live = chain;
+    if (!live || live.disposed) return;
+    if (suspendTimer) {
+      window.clearTimeout(suspendTimer);
+      suspendTimer = 0;
+    }
+    void ctx.resume().catch(() => {});
+    if (live.enabled) startTimer(live);
+  };
+  const onStop = () => {
+    const live = chain;
+    if (!live || live.disposed) return;
+    stopTimer(live);
+    scheduleContextIdleCheck(ctx);
+  };
+  const onLoadStart = () => {
+    const live = chain;
+    if (!live || live.disposed) return;
+    resetAnalysis(live);
+  };
+
   try {
-    const source = ctx.createMediaElementSource(video);
+    let ctxSources = sourceNodes.get(ctx);
+    if (!ctxSources) {
+      ctxSources = new WeakMap<HTMLVideoElement, MediaElementAudioSourceNode>();
+      sourceNodes.set(ctx, ctxSources);
+    }
+    let source = ctxSources.get(video);
+    if (!source) {
+      source = ctx.createMediaElementSource(video);
+      ctxSources.set(video, source);
+    }
 
     /* Measure the source before applying gain so the level target is stable. */
     const inputAnalyser = ctx.createAnalyser();
@@ -374,34 +415,78 @@ function attach(video: HTMLVideoElement, ctx: AudioContext) {
     outputAnalyser.connect(wet);
     wet.connect(ctx.destination);
 
-    const chain: Chain = {
+    chain = {
       ctx, video, source, agc, limiter, inputAnalyser, outputAnalyser, dry, wet,
       inputBuffer: new Float32Array(inputAnalyser.fftSize),
       outputBuffer: new Float32Array(outputAnalyser.fftSize),
-      timer: 0, resetTimer: 0, enabled: false, initialized: false,
+      timer: 0, resetTimer: 0, enabled: false, disposed: false,
+      onPlay, onStop, onLoadStart, initialized: false,
       levelDb: null, lastGainDb: 0, inputDb: null, outputDb: null, outputPeakDb: null, desiredDb: 0,
     };
     chains.set(video, chain);
     attachedRefs.push(new WeakRef(video));
-    video.addEventListener("play", () => {
-      if (suspendTimer) {
-        window.clearTimeout(suspendTimer);
-        suspendTimer = 0;
-      }
-      void ctx.resume().catch(() => {});
-      if (chain.enabled) startTimer(chain);
-    });
-    const onStop = () => {
-      stopTimer(chain);
-      scheduleContextIdleCheck(ctx);
-    };
+    video.addEventListener("play", onPlay);
     video.addEventListener("pause", onStop);
     video.addEventListener("ended", onStop);
-    video.addEventListener("loadstart", () => resetAnalysis(chain));
+    video.addEventListener("loadstart", onLoadStart);
     enableChain(chain);
   } catch {
     setState(video, "unsupported");
   }
+}
+
+/**
+ * 彻底拆掉一条链：断开 7 个节点、摘掉 4 个具名监听、清掉 2 个定时器。
+ * 只把 enabled 置 false 会让 AudioNode 永久挂在共享 AudioContext 上，
+ * 切几次集就堆一层常驻开销（耗电、偶发爆音）。
+ */
+function destroyChain(video: HTMLVideoElement) {
+  for (let i = attachedRefs.length - 1; i >= 0; i -= 1) {
+    const el = attachedRefs[i].deref();
+    if (!el || el === video) attachedRefs.splice(i, 1);
+  }
+  const chain = chains.get(video);
+  if (!chain) return;
+  chains.delete(video);
+  chain.disposed = true;
+  chain.enabled = false;
+  stopTimer(chain);
+  if (chain.resetTimer) {
+    window.clearTimeout(chain.resetTimer);
+    chain.resetTimer = 0;
+  }
+  video.removeEventListener("play", chain.onPlay);
+  video.removeEventListener("pause", chain.onStop);
+  video.removeEventListener("ended", chain.onStop);
+  video.removeEventListener("loadstart", chain.onLoadStart);
+  for (const node of [chain.source, chain.dry, chain.inputAnalyser, chain.agc, chain.limiter, chain.outputAnalyser, chain.wet]) {
+    try { node.disconnect(); } catch { /* 已断开 */ }
+  }
+  scheduleContextIdleCheck(chain.ctx);
+}
+
+/**
+ * 元素离开文档（或切源）时调用：先摘监听/定时器，再在微任务里确认元素确实
+ * 脱离文档才销毁节点。React 18 StrictMode 会「卸载再挂载」同一个 video，
+ * 那种情况只降级成 dry 路径，避免第二次 createMediaElementSource 抛错。
+ */
+export function disposeBalanceVolume(video: HTMLVideoElement | null) {
+  if (!video) return;
+  wanted.delete(video);
+  clearPending(video);
+  const chain = chains.get(video);
+  if (!chain) {
+    setState(video, "off");
+    return;
+  }
+  disableChain(chain);
+  if (!video.isConnected) {
+    destroyChain(video);
+    return;
+  }
+  queueMicrotask(() => {
+    if (!video.isConnected && !wanted.get(video)) destroyChain(video);
+  });
 }
 
 /** Apply the persisted preference to a video element. Creating the source node is lazy. */

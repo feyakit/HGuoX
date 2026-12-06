@@ -1,6 +1,6 @@
 import { Button, Input } from "../../shared/ui/ios/controls";
 import { Loader } from "../../shared/ui/ios/effects";
-import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import Hls from "hls.js";
 import { fmtTime, platform } from "../../shared/api/api";
@@ -12,6 +12,7 @@ import { usePlaybackActivity } from "./usePlaybackActivity";
 import { useProxyPlaybackRecovery } from "./useProxyPlaybackRecovery";
 import { createHlsRecovery, type HlsRecovery } from "./hlsRecovery";
 import { useSeekInput } from "./useSeekInput";
+import { createPlaybackClock, type PlaybackClock } from "./playbackClock";
 import AmbientGlow from "./AmbientGlow";
 import PlaybackLock from "./PlaybackLock";
 import { useInlinePlayerFullscreen } from "./useInlinePlayerFullscreen";
@@ -35,6 +36,27 @@ type Props = {
   className?: string;
   diagnosticContext?: Record<string, unknown>;
 };
+
+/** 进度条 + 时间码的独立订阅者：timeupdate 只重渲这一小块，不带动整个播放器。 */
+function InlineSeekRow({ clock, duration, enabled, resetKey, onSeek, trace }: {
+  clock: PlaybackClock; duration: number; enabled: boolean; resetKey: string;
+  onSeek: (target: number, input: string) => void;
+  trace: (event: string, data?: Record<string, unknown>) => void;
+}) {
+  const clockTime = useSyncExternalStore(clock.subscribe, clock.getSnapshot, clock.getSnapshot);
+  const seek = useSeekInput({ time: clockTime, duration, enabled, resetKey,
+    onInteraction: (phase, input, target, pointerTarget) => trace(`seek.input.${phase}`, { input, target, pointer_target: pointerTarget }),
+    onSeek,
+  });
+  const pct = duration > 0 ? (seek.time / duration) * 100 : 0;
+  return (
+    <div className="post-player-seek-row">
+      <Input aria-label="播放进度" type="range" {...seek.inputProps}
+        className="hg-range" style={{ ...seek.inputProps.style, "--fill": `${pct}%` } as React.CSSProperties} />
+      <span className="post-player-time">{fmtTime(seek.time)} / {fmtTime(duration)}</span>
+    </div>
+  );
+}
 
 export default function Player({
   src, poster, autoPlay, active = true, muted = false, loop = false, onEnded, onPlaying,
@@ -66,26 +88,25 @@ export default function Player({
   };
   const leaveWaiting = () => { clearWaitingTimer(); setShowWaiting(false); setWaiting(false); };
   useEffect(() => clearWaitingTimer, []);
-  const [time, setTime] = useState(0);
+  /* 进度不再进组件 state：播放器（含 video 元素、控制条、门户）每 250ms 重渲一次是白费的，
+     只有下面 InlineSeekRow 这个小订阅者需要跟着 timeupdate 走。 */
+  const [clock] = useState(createPlaybackClock);
   const [duration, setDuration] = useState(0);
   const [rate, setRate] = useState(1);
   const [errMsg, setErrMsg] = useState<string>("");
   const [controlsLocked, setControlsLocked] = useState(false);
-  const seek = useSeekInput({ time, duration, enabled: active && !controlsLocked, resetKey: src,
-    onInteraction: (phase, input, target, pointerTarget) => trace(`seek.input.${phase}`, { input, target, pointer_target: pointerTarget }),
-    onSeek: (target, input) => {
-      const video = videoRef.current;
-      if (!video || !activity.isActive()) return;
-      requestSeek(target, `legacy_${input}`);
-      enterWaiting(false);
-      if (hlsRef.current) {
-        try { hlsRef.current.startLoad(target); } catch { /* ignore */ }
-      }
-      video.currentTime = target;
-      trace("seek.assigned", { target });
-      setTime(video.currentTime);
-    },
-  });
+  const seekTo = (target: number, input: string) => {
+    const video = videoRef.current;
+    if (!video || !activity.isActive()) return;
+    requestSeek(target, `legacy_${input}`);
+    enterWaiting(false);
+    if (hlsRef.current) {
+      try { hlsRef.current.startLoad(target); } catch { /* ignore */ }
+    }
+    video.currentTime = target;
+    trace("seek.assigned", { target });
+    clock.publish(target);
+  };
 
   useEffect(() => {
     const video = videoRef.current;
@@ -205,8 +226,6 @@ export default function Player({
     setRate(next);
   };
 
-  const pct = duration > 0 ? (seek.time / duration) * 100 : 0;
-
   return (
     <div ref={slotRef} className={`post-player-slot ${className}`}>
     {createPortal(<div ref={wrapRef} className="post-player relative bg-black overflow-hidden"
@@ -230,7 +249,7 @@ export default function Player({
         onWaiting={() => enterWaiting(true)}
         onPlaying={() => { if (activity.isActive()) { leaveWaiting(); setErrMsg(""); onPlaying?.(); } }}
         onSeeked={() => leaveWaiting()}
-        onTimeUpdate={(e) => setTime((e.target as HTMLVideoElement).currentTime)}
+        onTimeUpdate={(e) => clock.publish((e.target as HTMLVideoElement).currentTime)}
         onLoadedMetadata={(e) => setDuration((e.target as HTMLVideoElement).duration || 0)}
         onEnded={() => { if (activity.isActive()) onEnded?.(); }}
         onError={() => {
@@ -265,11 +284,8 @@ export default function Player({
 
       {controls && (
         <div className="player-inline-controls" role="group" aria-label="播放控制">
-          <div className="post-player-seek-row">
-            <Input aria-label="播放进度" type="range" {...seek.inputProps}
-              className="hg-range" style={{ ...seek.inputProps.style, "--fill": `${pct}%` } as React.CSSProperties} />
-            <span className="post-player-time">{fmtTime(seek.time)} / {fmtTime(duration)}</span>
-          </div>
+          <InlineSeekRow clock={clock} duration={duration} enabled={active && !controlsLocked} resetKey={src}
+            onSeek={seekTo} trace={trace} />
           <div className="post-player-actions">
             <Button onClick={toggle} aria-label={playing ? "暂停" : "播放"} className="pressable">
               {playing ? <IPauseF size={16} /> : <IPlayF size={16} />}

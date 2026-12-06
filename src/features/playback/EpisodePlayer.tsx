@@ -2746,7 +2746,7 @@ export default function EpisodePlayer({ videoIds, startIndex = 0, title = "", mo
                           style={{
                             background: "var(--p-primary, #7C5CFF)",
                             boxShadow: scrubbing ? "0 0 12px rgba(124,92,255,.85)" : "0 0 8px rgba(124,92,255,.45)",
-                            transition: scrubbing ? "none" : "width .25s linear, box-shadow .16s ease",
+                            transition: scrubbing ? "none" : "transform .25s linear, box-shadow .16s ease",
                           }} />
                       </div>
                       {/* 进度点：拖动中 10→14px，保留品牌色描边再加一圈白晕 */}
@@ -2761,7 +2761,7 @@ export default function EpisodePlayer({ videoIds, startIndex = 0, title = "", mo
                             : "0 0 0 2px var(--p-primary, #7C5CFF), 0 0 8px rgba(124,92,255,.65)",
                           transition: scrubbing
                             ? "width .14s ease, height .14s ease, box-shadow .14s ease"
-                            : "left .25s linear, width .14s ease, height .14s ease, box-shadow .14s ease",
+                            : "width .14s ease, height .14s ease, box-shadow .14s ease",
                         }} />
                       {scrubbing && activePct !== null && (
                         <div className="absolute left-1/2 -translate-x-1/2 -top-8 px-3 py-1 rounded-full hg-chip-strong backdrop-blur-md text-[13px] font-bold tabular-nums whitespace-nowrap pointer-events-none elev-2"
@@ -2923,7 +2923,7 @@ export default function EpisodePlayer({ videoIds, startIndex = 0, title = "", mo
                 style={{
                   background: "var(--p-primary, #7C5CFF)",
                   boxShadow: scrubbing ? "0 0 12px rgba(124,92,255,.85)" : "0 0 8px rgba(124,92,255,.45)",
-                  transition: scrubbing ? "none" : "width .25s linear, box-shadow .16s ease",
+                  transition: scrubbing ? "none" : "transform .25s linear, box-shadow .16s ease",
                 }} />
             </div>
             <PlaybackProgress clock={playbackClock} duration={duration} preview={activePct} position
@@ -2937,7 +2937,7 @@ export default function EpisodePlayer({ videoIds, startIndex = 0, title = "", mo
                   : "0 0 0 2px var(--p-primary, #7C5CFF), 0 0 8px rgba(124,92,255,.65)",
                 transition: scrubbing
                   ? "width .14s ease, height .14s ease, box-shadow .14s ease"
-                  : "left .25s linear, width .14s ease, height .14s ease, box-shadow .14s ease",
+                  : "width .14s ease, height .14s ease, box-shadow .14s ease",
               }} />
             {scrubbing && activePct !== null && (
               <div className="absolute left-1/2 -translate-x-1/2 -top-8 px-3 py-1 rounded-full hg-chip-strong backdrop-blur-md text-[13px] font-bold tabular-nums whitespace-nowrap pointer-events-none elev-2"

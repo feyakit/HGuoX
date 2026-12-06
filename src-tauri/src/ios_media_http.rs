@@ -4,18 +4,43 @@
 
 use std::io;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::http::{HeaderName, HeaderValue, Response};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinHandle;
 
-const MAX_CONNECTIONS: usize = 24;
+const MAX_CONNECTIONS: usize = 64;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HEADERS: usize = 64;
+/// AVFoundation opens playlist + key + several segments at once; one connection
+/// serves them all instead of a fresh TCP handshake per segment.
+const MAX_KEEPALIVE_REQUESTS: usize = 256;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Listener limits. Production values are the consts above; tests shrink them
+/// so queueing and idle expiry can be observed without a 20s wait.
+#[derive(Clone, Copy)]
+struct Limits {
+    max_connections: usize,
+    max_keepalive_requests: usize,
+    header_timeout: Duration,
+    idle_timeout: Duration,
+    request_timeout: Duration,
+}
+
+impl Limits {
+    const PRODUCTION: Self = Self {
+        max_connections: MAX_CONNECTIONS,
+        max_keepalive_requests: MAX_KEEPALIVE_REQUESTS,
+        header_timeout: HEADER_TIMEOUT,
+        idle_timeout: IDLE_TIMEOUT,
+        request_timeout: REQUEST_TIMEOUT,
+    };
+}
 
 static SERVER: Mutex<Option<Running>> = Mutex::const_new(None);
 
@@ -56,11 +81,15 @@ pub(crate) async fn origin() -> Result<String, String> {
 }
 
 async fn start(handler: Handler) -> Result<Running, String> {
+    start_with(handler, Limits::PRODUCTION).await
+}
+
+async fn start_with(handler: Handler, limits: Limits) -> Result<Running, String> {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await
         .map_err(|_| "启动原生媒体通道失败".to_string())?;
     let port = listener.local_addr().map_err(|_| "读取媒体通道地址失败".to_string())?.port();
     let endpoint = Endpoint::new(port)?;
-    let task = tokio::spawn(listen(listener, endpoint.clone(), handler));
+    let task = tokio::spawn(listen(listener, endpoint.clone(), handler, limits));
     Ok(Running { endpoint, task })
 }
 
@@ -92,20 +121,26 @@ impl Handler {
     }
 }
 
-async fn listen(listener: TcpListener, endpoint: Endpoint, handler: Handler) {
-    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+async fn listen(listener: TcpListener, endpoint: Endpoint, handler: Handler, limits: Limits) {
+    let slots = Arc::new(Semaphore::new(limits.max_connections));
     loop {
-        // No unbounded queue of waiting tasks; excess accepted sockets close.
+        // Take the permit before accept so a burst of AVFoundation connections
+        // queues in the kernel listen backlog instead of having its accepted
+        // socket dropped on the floor (the old `try_acquire` silently closed).
+        let Ok(slot) = slots.clone().acquire_owned().await else { break };
         let Ok((stream, peer)) = listener.accept().await else { break };
-        if !peer.ip().is_loopback() { continue; }
-        let Ok(slot) = slots.clone().try_acquire_owned() else { continue };
+        if !peer.ip().is_loopback() {
+            drop(slot);
+            continue;
+        }
         let endpoint = endpoint.clone();
         let handler = handler.clone();
         tokio::spawn(async move {
             let _slot = slot;
-            // One deadline includes header reads, media loading and all writes.
-            // Slow clients cannot hold a permit indefinitely by trickling bytes.
-            let _ = tokio::time::timeout(REQUEST_TIMEOUT, serve(stream, &endpoint, &handler)).await;
+            // Media responses are small and latency-sensitive: never let Nagle
+            // hold a playlist or segment tail.
+            let _ = stream.set_nodelay(true);
+            let _ = serve(stream, &endpoint, &handler, limits).await;
         });
     }
 }
@@ -116,6 +151,7 @@ struct Request {
     query: String,
     range: Option<String>,
     origin: Option<String>,
+    keep_alive: bool,
 }
 
 fn app_origin(origin: &str) -> bool {
@@ -148,6 +184,8 @@ fn parse_request(bytes: &[u8], endpoint: &Endpoint) -> Result<Request, u16> {
     let mut origins = Vec::new();
     let mut ranges = Vec::new();
     let mut if_range = false;
+    let mut conn_close = false;
+    let mut conn_keep_alive = false;
     for (index, line) in lines.enumerate() {
         if index >= MAX_HEADERS { return Err(431); }
         let (name, value) = line.split_once(':').ok_or(400_u16)?;
@@ -158,6 +196,14 @@ fn parse_request(bytes: &[u8], endpoint: &Endpoint) -> Result<Request, u16> {
         if name.eq_ignore_ascii_case("origin") { origins.push(value); }
         if name.eq_ignore_ascii_case("range") { ranges.push(value); }
         if name.eq_ignore_ascii_case("if-range") { if_range = true; }
+        if name.eq_ignore_ascii_case("connection") {
+            if value.split(',').any(|token| token.trim().eq_ignore_ascii_case("close")) {
+                conn_close = true;
+            }
+            if value.split(',').any(|token| token.trim().eq_ignore_ascii_case("keep-alive")) {
+                conn_keep_alive = true;
+            }
+        }
         if name.eq_ignore_ascii_case("transfer-encoding")
             || (name.eq_ignore_ascii_case("content-length") && value != "0")
         {
@@ -176,24 +222,31 @@ fn parse_request(bytes: &[u8], endpoint: &Endpoint) -> Result<Request, u16> {
     } else {
         None
     };
+    let keep_alive = if version == "HTTP/1.1" { !conn_close } else { conn_keep_alive && !conn_close };
     Ok(Request {
         head: method == "HEAD", path: path.to_owned(), query: query.to_owned(), range,
         origin: origins.first().map(|origin| (*origin).to_owned()),
+        keep_alive,
     })
 }
 
-async fn read_headers(stream: &mut TcpStream, bytes: &mut Vec<u8>) -> Result<(), u16> {
+/// Reads one request head into `buf`, then drains exactly those bytes so any
+/// pipelined request that arrived in the same read stays for the next round.
+/// `Ok(None)` means the peer closed without starting a request.
+async fn read_headers(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Result<Option<Vec<u8>>, u16> {
     let mut buffer = [0_u8; 1024];
     loop {
-        if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
-            bytes.truncate(end + 4);
-            return Ok(());
+        if let Some(end) = buf.windows(4).position(|part| part == b"\r\n\r\n") {
+            let block = buf.drain(..end + 4).collect();
+            return Ok(Some(block));
         }
-        if bytes.len() >= MAX_HEADER_BYTES { return Err(431); }
-        let remaining = buffer.len().min(MAX_HEADER_BYTES - bytes.len());
+        if buf.len() >= MAX_HEADER_BYTES { return Err(431); }
+        let remaining = buffer.len().min(MAX_HEADER_BYTES - buf.len());
         let count = stream.read(&mut buffer[..remaining]).await.map_err(|_| 400_u16)?;
-        if count == 0 { return Err(400); }
-        bytes.extend_from_slice(&buffer[..count]);
+        if count == 0 {
+            return if buf.is_empty() { Ok(None) } else { Err(400) };
+        }
+        buf.extend_from_slice(&buffer[..count]);
     }
 }
 
@@ -207,22 +260,67 @@ fn error_response(status: u16) -> Response<Vec<u8>> {
         .body(message.as_bytes().to_vec()).expect("fixed HTTP response")
 }
 
-async fn serve(mut stream: TcpStream, endpoint: &Endpoint, handler: &Handler) -> io::Result<()> {
-    let mut headers = Vec::with_capacity(2048);
-    let read = tokio::time::timeout(HEADER_TIMEOUT, read_headers(&mut stream, &mut headers)).await;
-    // Even a rejected HEAD carries the corresponding GET length, never a body.
-    let head = headers.starts_with(b"HEAD ");
-    match read {
-        Ok(Ok(())) => {}
-        Ok(Err(status)) => return write_response(&mut stream, head, None, error_response(status)).await,
-        Err(_) => return write_response(&mut stream, head, None, error_response(408)).await,
+async fn serve(mut stream: TcpStream, endpoint: &Endpoint, handler: &Handler, limits: Limits) -> io::Result<()> {
+    let mut buf = Vec::with_capacity(2048);
+    let started = Instant::now();
+    let mut served = 0_usize;
+    for req_idx in 0..limits.max_keepalive_requests {
+        // The first request keeps the old 5s header deadline; later requests on
+        // a reused connection get the longer idle deadline and just close when
+        // the player goes quiet.
+        let timeout = if req_idx == 0 { limits.header_timeout } else { limits.idle_timeout };
+        let read = tokio::time::timeout(timeout, read_headers(&mut stream, &mut buf)).await;
+        let headers = match read {
+            Ok(Ok(Some(headers))) => headers,
+            Ok(Ok(None)) => break,
+            Ok(Err(status)) => {
+                let head = buf.starts_with(b"HEAD ");
+                let _ = write_response(&mut stream, head, None, error_response(status), false).await;
+                break;
+            }
+            Err(_) => {
+                if req_idx > 0 && buf.is_empty() { break; }
+                let head = buf.starts_with(b"HEAD ");
+                let _ = write_response(&mut stream, head, None, error_response(408), false).await;
+                break;
+            }
+        };
+        // Even a rejected HEAD carries the corresponding GET length, never a body.
+        let head = headers.starts_with(b"HEAD ");
+        let request = match parse_request(&headers, endpoint) {
+            Ok(request) => request,
+            Err(status) => {
+                let _ = write_response(&mut stream, head, None, error_response(status), false).await;
+                break;
+            }
+        };
+        let keep_alive = request.keep_alive && req_idx + 1 < limits.max_keepalive_requests;
+        // One deadline covers media loading and all writes: a slow client cannot
+        // hold a permit indefinitely by trickling bytes.
+        let write = tokio::time::timeout(limits.request_timeout, async {
+            let response = handler.response(&request, &endpoint.origin).await;
+            write_response(&mut stream, request.head, request.origin.as_deref(), response, keep_alive).await
+        })
+        .await;
+        match write {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(err),
+            Err(_) => {
+                let _ = stream.shutdown().await;
+                return Ok(());
+            }
+        }
+        served += 1;
+        if !keep_alive { break; }
     }
-    let request = match parse_request(&headers, endpoint) {
-        Ok(request) => request,
-        Err(status) => return write_response(&mut stream, head, None, error_response(status)).await,
-    };
-    let response = handler.response(&request, &endpoint.origin).await;
-    write_response(&mut stream, request.head, request.origin.as_deref(), response).await
+    if served > 1 {
+        crate::netlog::net(&format!(
+            "[net] iosmedia conn reqs={served} reuse={} ms={}",
+            served.saturating_sub(1),
+            started.elapsed().as_millis()
+        ));
+    }
+    stream.shutdown().await
 }
 
 async fn write_response(
@@ -230,13 +328,19 @@ async fn write_response(
     head: bool,
     origin: Option<&str>,
     response: Response<Vec<u8>>,
+    keep_alive: bool,
 ) -> io::Result<()> {
     let (parts, body) = response.into_parts();
     let status = parts.status;
-    let mut headers = format!("HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n",
+    let mut headers = format!("HTTP/1.1 {} {}\r\nContent-Length: {}\r\n",
         status.as_u16(), status.canonical_reason().unwrap_or("Response"), body.len());
+    if keep_alive {
+        headers.push_str("Connection: keep-alive\r\nKeep-Alive: timeout=20\r\nCache-Control: no-store\r\n");
+    } else {
+        headers.push_str("Connection: close\r\nCache-Control: no-store\r\n");
+    }
     for (name, value) in &parts.headers {
-        if matches!(name.as_str(), "content-length" | "connection" | "transfer-encoding" | "cache-control" | "access-control-allow-origin" | "vary") {
+        if matches!(name.as_str(), "content-length" | "connection" | "keep-alive" | "transfer-encoding" | "cache-control" | "access-control-allow-origin" | "vary") {
             continue;
         }
         if let Ok(value) = value.to_str() {
@@ -254,7 +358,11 @@ async fn write_response(
     headers.push_str("\r\n");
     stream.write_all(headers.as_bytes()).await?;
     if !head { stream.write_all(&body).await?; }
-    stream.shutdown().await
+    if keep_alive {
+        stream.flush().await
+    } else {
+        stream.shutdown().await
+    }
 }
 
 #[cfg(test)]
@@ -270,8 +378,12 @@ mod tests {
 
     impl Fixture {
         async fn new() -> Self {
+            Self::with_limits(Limits::PRODUCTION).await
+        }
+
+        async fn with_limits(limits: Limits) -> Self {
             let calls = Arc::new(AtomicUsize::new(0));
-            let running = start(Handler::Fixture(calls.clone())).await.expect("fixture listener");
+            let running = start_with(Handler::Fixture(calls.clone()), limits).await.expect("fixture listener");
             Self { running, calls }
         }
 
@@ -291,22 +403,55 @@ mod tests {
         body: Vec<u8>,
     }
 
+    /// Reads exactly one response: head by `\r\n\r\n`, body by `Content-Length`.
+    /// Needed for keep-alive, where the socket stays open after the body.
+    async fn read_reply(stream: &mut TcpStream, expect_body: bool) -> Reply {
+        let mut bytes = Vec::new();
+        let mut scratch = [0_u8; 1024];
+        /* Headers and a small body usually arrive in the same read, so the bytes
+           after \r\n\r\n are kept as the start of the body instead of dropped. */
+        let (head, mut body) = loop {
+            if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+                let rest = bytes.split_off(end + 4);
+                bytes.truncate(end);
+                break (bytes, rest);
+            }
+            let count = stream.read(&mut scratch).await.expect("read response head");
+            assert!(count > 0, "connection closed before HTTP headers");
+            bytes.extend_from_slice(&scratch[..count]);
+        };
+        let text = std::str::from_utf8(&head).unwrap();
+        let mut lines = text.split("\r\n");
+        let status = lines.next().unwrap().split(' ').nth(1).unwrap().parse().unwrap();
+        let headers: HashMap<String, String> = lines.map(|line| {
+            let (key, value) = line.split_once(':').unwrap();
+            (key.to_ascii_lowercase(), value.trim().to_owned())
+        }).collect();
+        if expect_body {
+            let length: usize = headers.get("content-length").expect("content-length").parse().unwrap();
+            assert!(body.len() <= length, "server sent more body than Content-Length");
+            let arrived = body.len();
+            body.resize(length, 0);
+            if arrived < length {
+                stream.read_exact(&mut body[arrived..]).await.expect("read response body");
+            }
+        } else {
+            body.clear();
+        }
+        Reply { status, headers, body }
+    }
+
     async fn exchange(endpoint: &Endpoint, raw: &str) -> Reply {
+        let expect_body = !raw.starts_with("HEAD ");
         tokio::time::timeout(Duration::from_secs(3), async {
             let mut stream = TcpStream::connect(&endpoint.host).await.expect("connect fixture");
             stream.write_all(raw.as_bytes()).await.expect("write request");
-            let mut bytes = Vec::new();
-            stream.read_to_end(&mut bytes).await.expect("read response");
-            let split = bytes.windows(4).position(|part| part == b"\r\n\r\n").expect("HTTP headers");
-            let text = std::str::from_utf8(&bytes[..split]).unwrap();
-            let mut lines = text.split("\r\n");
-            let status = lines.next().unwrap().split(' ').nth(1).unwrap().parse().unwrap();
-            let headers = lines.map(|line| {
-                let (key, value) = line.split_once(':').unwrap();
-                (key.to_ascii_lowercase(), value.trim().to_owned())
-            }).collect();
-            Reply { status, headers, body: bytes[split + 4..].to_vec() }
+            read_reply(&mut stream, expect_body).await
         }).await.expect("socket request deadline")
+    }
+
+    fn request_line(endpoint: &Endpoint, method: &str, route: &str) -> String {
+        format!("{method} /{}{route} HTTP/1.1\r\nHost: {}\r\n\r\n", endpoint.capability, endpoint.host)
     }
 
     #[tokio::test]
@@ -414,6 +559,79 @@ mod tests {
             assert_eq!(fixture.request("GET", "/seg?u=binary", headers).await.status, 400);
         }
         assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// AVFoundation probes a playlist and then pulls key + segments; it keeps the
+    /// socket. Two requests must be answered on the SAME connection, and an
+    /// explicit `Connection: close` must still end it.
+    #[tokio::test]
+    async fn socket_keep_alive_serves_consecutive_requests_on_one_connection() {
+        let fixture = Fixture::new().await;
+        let endpoint = &fixture.running.endpoint;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut stream = TcpStream::connect(&endpoint.host).await.expect("connect fixture");
+            for index in 0..3 {
+                stream.write_all(request_line(endpoint, "GET", "/seg?u=binary").as_bytes()).await.unwrap();
+                let reply = read_reply(&mut stream, true).await;
+                assert_eq!(reply.status, 200);
+                assert_eq!(reply.body, b"0123456789");
+                assert_eq!(reply.headers["connection"], "keep-alive");
+                assert_eq!(reply.headers["keep-alive"], "timeout=20");
+                assert_eq!(fixture.calls.load(Ordering::SeqCst), index + 1, "same socket, one request at a time");
+            }
+            let close = format!("GET /{}/seg?u=binary HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", endpoint.capability, endpoint.host);
+            stream.write_all(close.as_bytes()).await.unwrap();
+            let reply = read_reply(&mut stream, true).await;
+            assert_eq!(reply.status, 200);
+            assert_eq!(reply.headers["connection"], "close");
+            let mut rest = Vec::new();
+            assert_eq!(stream.read_to_end(&mut rest).await.unwrap(), 0, "server closes after Connection: close");
+        }).await.expect("keep-alive deadline");
+    }
+
+    /// An idle reused connection is dropped after the idle deadline, not held
+    /// until the 90s request deadline.
+    #[tokio::test]
+    async fn socket_keep_alive_idle_connection_closes_after_idle_timeout() {
+        let idle = Duration::from_millis(200);
+        let fixture = Fixture::with_limits(Limits { idle_timeout: idle, ..Limits::PRODUCTION }).await;
+        let endpoint = &fixture.running.endpoint;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut stream = TcpStream::connect(&endpoint.host).await.expect("connect fixture");
+            stream.write_all(request_line(endpoint, "GET", "/seg?u=binary").as_bytes()).await.unwrap();
+            assert_eq!(read_reply(&mut stream, true).await.status, 200);
+            let started = Instant::now();
+            let mut rest = Vec::new();
+            assert_eq!(stream.read_to_end(&mut rest).await.unwrap(), 0, "idle socket closed without a response");
+            assert!(started.elapsed() >= idle - Duration::from_millis(50), "closed after {:?}, too early", started.elapsed());
+            assert!(started.elapsed() < Duration::from_secs(3), "closed after {:?}, not an idle timeout", started.elapsed());
+        }).await.expect("idle deadline");
+    }
+
+    /// Over the connection cap the new socket must queue and still be served,
+    /// not be closed the way the old `try_acquire` path did.
+    #[tokio::test]
+    async fn socket_over_capacity_queues_instead_of_dropping_the_connection() {
+        let fixture = Fixture::with_limits(Limits { max_connections: 1, ..Limits::PRODUCTION }).await;
+        let endpoint = &fixture.running.endpoint;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut held = TcpStream::connect(&endpoint.host).await.expect("connect holder");
+            held.write_all(request_line(endpoint, "GET", "/seg?u=binary").as_bytes()).await.unwrap();
+            assert_eq!(read_reply(&mut held, true).await.status, 200);
+
+            // Socket two is accepted by the kernel but has no permit yet.
+            let mut queued = TcpStream::connect(&endpoint.host).await.expect("connect queued");
+            queued.write_all(request_line(endpoint, "GET", "/seg?u=binary").as_bytes()).await.unwrap();
+            assert!(tokio::time::timeout(Duration::from_millis(150), read_reply(&mut queued, true)).await.is_err(),
+                "queued request must wait for a free permit");
+            assert_eq!(fixture.calls.load(Ordering::SeqCst), 1, "queued request must not reach the handler early");
+
+            drop(held);
+            let reply = read_reply(&mut queued, true).await;
+            assert_eq!(reply.status, 200);
+            assert_eq!(reply.body, b"0123456789");
+            assert_eq!(fixture.calls.load(Ordering::SeqCst), 2, "queued request is served, not dropped");
+        }).await.expect("queue deadline");
     }
 
     #[tokio::test]

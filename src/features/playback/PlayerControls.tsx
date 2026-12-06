@@ -3,7 +3,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { fmtTime } from "../../shared/api/api";
 import { useSeekInput } from "./useSeekInput";
 import { ICheck, ICompress, IExpand, ILockF, INext, IPauseF, IPip, IPlayF, ITheater, IVertSwap, IVol, IVolMute } from "../../shared/ui/icons";
-import type { PlaybackClock } from "./playbackClock";
+import { createPreviewStore, type PlaybackClock, type PreviewStore } from "./playbackClock";
 
 type Props = {
   paused: boolean;
@@ -37,16 +37,49 @@ type Props = {
 
 const formatClock = (s: number) => fmtTime(Math.max(0, s || 0)).padStart(5, "0");
 
+/** 只订阅 clock 的进度条：track + range 一起搬进来，父级不再跟着 timeupdate 重渲。 */
+function DesktopSeekBar({ clock, duration, buffered, seekEnabled, seekKey, preview, onSeek, onSeekInteraction }: {
+  clock: PlaybackClock; duration: number; buffered: number; seekEnabled: boolean; seekKey?: string;
+  preview: PreviewStore;
+  onSeek: (t: number, source?: string) => void;
+  onSeekInteraction?: (phase: string, input: string, target: number, pointerTarget?: number) => void;
+}) {
+  const clockTime = useSyncExternalStore(clock.subscribe, clock.getSnapshot, clock.getSnapshot);
+  const seek = useSeekInput({ time: clockTime, duration, enabled: seekEnabled, resetKey: seekKey,
+    onPreview: preview.publish, onInteraction: onSeekInteraction,
+    onSeek: (target, input) => onSeek(target, `desktop_${input}`) });
+  const played = duration > 0 ? Math.min(1, seek.time / duration) : 0;
+  return (
+    <div className={`desktop-seek ${seekEnabled ? "is-seekable" : ""}`}>
+      <div className="desktop-seek-track">
+        <span className="desktop-seek-buffer" style={{ width: `${Math.min(1, buffered) * 100}%` }} />
+        {/* 宽度固定 100%，进度靠 scaleX 走合成层；改 width 每次 timeupdate 都会 reflow */}
+        <span className="desktop-seek-played" style={{ width: "100%", transformOrigin: "left center", transform: `scaleX(${played})` }} />
+      </div>
+      <Input aria-label="播放进度" type="range" {...seek.inputProps} />
+    </div>
+  );
+}
+
+/** 时间码（含拖动预览）：同样只订阅 clock / 预览 store。 */
+function DesktopTimecode({ clock, duration, preview }: { clock: PlaybackClock; duration: number; preview: PreviewStore }) {
+  const clockTime = useSyncExternalStore(clock.subscribe, clock.getSnapshot, clock.getSnapshot);
+  const previewTime = useSyncExternalStore(preview.subscribe, preview.getSnapshot, preview.getSnapshot);
+  const time = previewTime ?? clockTime;
+  return (
+    <span className="player-timecode"><span>{formatClock(time)}</span><span className="player-time-separator">/</span>{formatClock(duration)}</span>
+  );
+}
+
 export default function PlayerControls({
   paused, clock, duration, buffered = 0, rate, muted, volume, theater = false, fullscreen = false,
   visible = true, seekEnabled = true, seekKey, nextDisabled = false, nextTitle = "下一个", swipeEp = false, onToggle, onSeek, onSeekInteraction, onRate, onMute, onVolume, onPip, onLock, onTheater, onFullscreen, onNext, onToggleSwipe,
 }: Props) {
   const [speedOpen, setSpeedOpen] = useState(false);
   const boxRef = useRef<HTMLDivElement>(null);
-  const clockTime = useSyncExternalStore(clock.subscribe, clock.getSnapshot, clock.getSnapshot);
-  const seek = useSeekInput({ time: clockTime, duration, enabled: seekEnabled, resetKey: seekKey, onInteraction: onSeekInteraction,
-    onSeek: (target, input) => onSeek(target, `desktop_${input}`) });
-  const pct = duration ? Math.min(100, (seek.time / duration) * 100) : 0;
+  /* 拖动预览值走独立订阅（DesktopSeekBar 写、DesktopTimecode 读），
+     这样 4Hz 的 timeupdate 只重渲进度条与时间码，不再把整条控制条（按钮/倍速菜单/音量杆）拖着重渲。 */
+  const [preview] = useState(() => createPreviewStore());
 
   useEffect(() => {
     if (!speedOpen) return;
@@ -63,13 +96,8 @@ export default function PlayerControls({
         // Native button activation must not also toggle Feed's playback shortcut.
         if ([" ", "Enter"].includes(event.key) && (event.target as HTMLElement).closest("button")) event.stopPropagation();
       }}>
-      <div className={`desktop-seek ${seekEnabled ? "is-seekable" : ""}`}>
-        <div className="desktop-seek-track">
-          <span className="desktop-seek-buffer" style={{ width: `${Math.min(1, buffered) * 100}%` }} />
-          <span className="desktop-seek-played" style={{ width: `${pct}%` }} />
-        </div>
-        <Input aria-label="播放进度" type="range" {...seek.inputProps} />
-      </div>
+      <DesktopSeekBar clock={clock} duration={duration} buffered={buffered} seekEnabled={seekEnabled} seekKey={seekKey}
+        preview={preview} onSeek={onSeek} onSeekInteraction={onSeekInteraction} />
 
       <div className="desktop-control-row">
         <Button className="player-control primary-play" aria-label={paused ? "播放" : "暂停"} data-tooltip={paused ? "播放 Space" : "暂停 Space"} onClick={onToggle}>
@@ -86,7 +114,7 @@ export default function PlayerControls({
             <IVertSwap size={19} strokeWidth={1.7} />
           </Button>
         )}
-        <span className="player-timecode"><span>{formatClock(seek.time)}</span><span className="player-time-separator">/</span>{formatClock(duration)}</span>
+        <DesktopTimecode clock={clock} duration={duration} preview={preview} />
         <div className="player-control-spacer" />
         <div className="player-speed-slot">
           <Button className={`player-control player-speed ${rate !== 1 ? "is-on" : ""}`} aria-label="倍速" aria-haspopup="menu" aria-expanded={speedOpen}

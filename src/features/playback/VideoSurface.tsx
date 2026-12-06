@@ -1,7 +1,7 @@
 import { useContext, useEffect, useLayoutEffect, useImperativeHandle, useRef, forwardRef, useState } from "react";
 import Hls from "hls.js";
 import AmbientGlow from "./AmbientGlow";
-import { setBalanceVolume } from "./balanceVolume";
+import { disposeBalanceVolume, setBalanceVolume } from "./balanceVolume";
 import { platform } from "../../shared/api/api";
 import { PageCoveredContext } from "../../shared/model/pageVisibility";
 import { connectNativeMedia, playbackSource } from "./mediaTransport";
@@ -288,7 +288,10 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
     const video = videoRef.current;
     if (!video) return;
     setBalanceVolume(video, balanceVolume && active);
-    return () => setBalanceVolume(video, false);
+    /* 卸载/切源时必须把 AudioNode、具名监听和 50ms 定时器一起拆掉：
+       只 setBalanceVolume(false) 会把 dry 路径留着、定时器停掉但节点常驻，
+       切几次集之后 Web Audio 图越堆越多（耗电、偶发爆音）。 */
+    return () => disposeBalanceVolume(video);
   }, [balanceVolume, active]);
 
   const handleVideoError = () => {
@@ -298,7 +301,8 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
 
   return (
     <div className="relative isolate h-full w-full">
-      {ambientGlow && active && <AmbientGlow videoRef={videoRef} active={active} />}
+      {/* fit=cover 时视频铺满整块舞台，黑边本来就不存在，色晕无处可铺，采样纯属白烧 GPU */}
+      {ambientGlow && active && fit !== "cover" && <AmbientGlow videoRef={videoRef} active={active} />}
     <video
       ref={videoRef}
       poster={poster}
