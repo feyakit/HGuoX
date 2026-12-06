@@ -794,7 +794,7 @@ html[data-fx="low"] .ios-empty { animation: none; }
 /* ===== 安卓 / 鸿蒙：弹层不做毛玻璃（上游 #458）=====
    真机上弹层背后的视频每帧都在变，backdrop-filter 要把整块背景回读 + 模糊一遍，
    于是「弹层一开，背后视频就掉帧、机器发烫」。这里换成预置的实色 token
-   --ios-glass-solid（#29292d），和系统「降低透明度 / 不支持 backdrop-filter」时
+   --ios-glass-solid（当前主题里是 #242424），和系统「降低透明度 / 不支持 backdrop-filter」时
    用的是同一个颜色——那本来就是这个 App 已经验收过的观感，不是新配色。
    ::before 的高光、1px 描边、投影全部保留，所以不是「突变」成一块死板。
    iOS 仍然走毛玻璃（Apple 的合成器对 blur 有硬件路径）。 */
