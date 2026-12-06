@@ -351,7 +351,13 @@ body { background:var(--motion-paper); }
 .ios-setting-group>div,.ios-setting-group>button { min-height:78px; }
 .ios-setting-group>:not(:last-child) { border-bottom:1px solid var(--ios-edge); }
 
-.ios-button:not([data-card],.ios-icon-button,.ios-switch,.ios-mobile-nav-item,.ios-overlay-backdrop,.win-caption-tool) {
+/* 默认按钮圆角：原来是 `.ios-button:not([data-card],.ios-icon-button,…)` —— 选择器列表版
+   `:not()` 是 Chrome 88+ 才有的写法，老内核（Chrome ≤87 的 WebView / 老盒子）认不出会
+   **丢掉整条规则**，普通按钮就集体变成方角（上游 #454 踩过同一个坑）。
+   改成 `Button` 组件按同样的排除条件打 `data-pill` 标记（见 controls.tsx），
+   权重仍是 `(0,2,0)`：类 + 属性，与原来「类 + :not() 取参数最高值」完全等价，
+   所以跟其它组件覆写（`.ios-button.hg-set-row` 0px、`.ios-topic-card` 16px 等）的胜负关系不变。 */
+.ios-button[data-pill] {
   border-radius:var(--control-radius);
   transition:scale .24s var(--motion-spring),box-shadow .2s ease,background-color .2s ease,color .2s ease,opacity .2s ease;
 }

@@ -2,7 +2,7 @@ import { Button, Image, Surface } from "./ios/controls";
 import React, { useState } from "react";
 import { cover, logLine, platform } from "../api/api";
 export { Sheet, Modal } from "./ios/overlays";
-import { useStore } from "../model/store";
+import { useToasts } from "../model/store";
 import { Loader } from "./ios/effects";
 import { IBoltF, ICheck, IGlobe, IHeartF, IMinus, ISparkF, IStarF } from "./icons";
 
@@ -58,7 +58,7 @@ export function Empty({ icon, title, sub, action, onAction }: {
 
 /* ——— Toast ——— */
 export function ToastHost() {
-  const { toasts } = useStore();
+  const toasts = useToasts();
   const content = (
     <div role="status" aria-live="polite" aria-atomic="true" className="ios-toast-host absolute inset-x-0 z-[300] flex flex-col items-center gap-2 pointer-events-none px-6" style={{ bottom: "calc(var(--sab, 0px) + 96px)" }}>
       {toasts.map((t) =>
