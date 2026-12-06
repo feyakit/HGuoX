@@ -744,6 +744,14 @@ pub async fn get_public_dns(
     get_with_dns(raw, timeout, accept, referer, true, None).await
 }
 
+/// 同 [`get`]，但只取前 `bytes` 字节（`Range: bytes=0-(bytes-1)`）。
+///
+/// 给「这个域名通不通」这类探测用：判断可达性不必下载整张图。
+pub async fn get_range(raw: &str, timeout: Duration, bytes: u64) -> Result<reqwest::Response, String> {
+    let range = format!("bytes=0-{}", bytes.saturating_sub(1));
+    get_with_dns(raw, timeout, None, None, false, Some(range.as_str())).await
+}
+
 async fn get_with_dns(
     raw: &str,
     timeout: Duration,
