@@ -27,6 +27,7 @@
     "test:player-v3013": "node scripts/test-player-v3013.mjs",
     "test:player-orientation": "node scripts/test-player-orientation.mjs",
     "test:ep-next-load": "node scripts/test-ep-next-load.mjs",
+    "test:ep-preheat": "node scripts/test-ep-preheat.mjs",
     "test:seek-hint": "node scripts/shoot-seek-hint.mjs",
     "test:seek-symmetry": "node scripts/verify-seek-hint-symmetry.mjs",
     "test:fav-count": "node scripts/test-fav-count.mjs",

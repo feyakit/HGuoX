@@ -4,6 +4,7 @@ import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, use
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, cover, fmt, fmtTime, hostOf, isMobile, logLine, platform, playlist } from "../../shared/api/api";
+import { createPreheater, PREHEAT_LEAD_SECONDS } from "./nextEpisodePreheat";
 import type { Detail, Episode, PlayInfo, Post, VideoCard } from "../../shared/api/types";
 import { useStore } from "../../shared/model/store";
 import { Img, Sheet } from "../../shared/ui/ui";
@@ -230,6 +231,24 @@ export default function EpisodePlayer({ videoIds, startIndex = 0, title = "", mo
      所以「重进这一集 / 回到前台」仍然重新问一次（原来的语义不变）。
      用途：切到下一集时直接吃预取那一份，不再问第二次（v3.0.20 修「加载两次」）。 */
   const prefetchedPlay = useRef<Record<string, { at: number; url: string }>>({});
+  /* 3.1.4 组 E：下一集「媒体」预热（地址预取在上面那条 effect 里，v3.0.20 就有）。
+     门控读 ref 不读 state：onTime 每秒来好几次，不能因为门控变化就重渲染。 */
+  const preheatGates = useRef({ active: false, paused: true, playingKey: "", playKey: "" });
+  const preheater = useMemo(() => createPreheater({
+    /* 目标高度 = 舞台渲染高度 × dpr：选档要跟用户真正看到的像素对上 */
+    targetPx: () => {
+      const el = videoRef.current?.el();
+      const h = el && el.clientHeight > 0 ? el.clientHeight : window.innerHeight;
+      return Math.round(h * (window.devicePixelRatio || 1));
+    },
+    allowed: () => {
+      const g = preheatGates.current;
+      return g.active && !g.paused && !!g.playingKey && g.playingKey === g.playKey
+        && document.visibilityState === "visible";
+    },
+  }), []);
+  /* 离开播放页时把在途的预热掐掉：别让一条没人要的下载跟着用户回到列表页 */
+  useEffect(() => () => preheater.reset(), [preheater]);
   const [relatedByVideo, setRelatedByVideo] = useState<Record<string, VideoCard[]>>({});
 
   const playbackClock = useMemo(() => createPlaybackClock(), []);
@@ -449,6 +468,7 @@ export default function EpisodePlayer({ videoIds, startIndex = 0, title = "", mo
     resumeRef.current = null;
     lastSaveRef.current = 0;
     prefetchedPlay.current = {};
+    preheater.reset();
     liveRef.current = { id: 0, ep: 1, dur: 0, t: 0, permissionKey: "", accountScope };
   }, [accountScope]);
   const mounted = useRef(true);
@@ -622,6 +642,8 @@ export default function EpisodePlayer({ videoIds, startIndex = 0, title = "", mo
     /* 旧线路的「预取落地」标记一并作废：playKey 不含线路代次，不清的话
        换线后切集会吃到上一条线路的地址（等于没重取）。 */
     prefetchedPlay.current = {};
+    /* 预热同理：旧线路热过的字节在新线路上没有意义，清掉才能重热一次。 */
+    preheater.reset();
     setHevcFallback({});
     if (!active) return;
     const v = videoRef.current?.el();
@@ -763,11 +785,23 @@ export default function EpisodePlayer({ videoIds, startIndex = 0, title = "", mo
   /* 观看进度：onTime 里每 5 秒落一次；退出播放页时再用 liveRef 兜一次 */
   const onTimeTick = (t: number) => {
     if (!isCurrentPlayback()) return;
+    preheatGates.current = { active, paused, playingKey, playKey };
     // Keep the writer from this observation; a later clear must invalidate old cleanup data.
     if (active) historyWriter.current = addHistory;
     liveRef.current = { id: curId, ep: curEp, dur: duration, t, permissionKey, accountScope };
     playbackClock.publish(t);
     const hasNextEp = !endless && kind === "video" && episodes.some((e) => e.ep_num === curEp + 1);
+    /* 3.1.4 组 E：片尾 N 秒内，把**下一集的媒体**提前打进本地代理
+       （master → 变体清单 → AES key → 首片）。地址预取 v3.0.20 已有，这里补的是媒体那几段往返。
+       以当前正在播的那条流为准：用户手动切过画质就热手动选的那条，不与他冲突。 */
+    if (hasNextEp && duration > PREHEAT_LEAD_SECONDS + 1 && duration - t <= PREHEAT_LEAD_SECONDS) {
+      /* 地址用**下一集**那条（上面那条 prefetch effect 早就拿到了）；画质跟当前播放走的同一条，
+         用户手动切到高清就热高清，不与他手动选择冲突。 */
+      const nextKey = `${curId}:${curEp + 1}`;
+      const nextHevc = preferHevc && hevcUrls[nextKey] ? hevcUrls[nextKey] : "";
+      const nextStream = nextHevc || playUrls[nextKey] || "";
+      if (nextStream) preheater.maybeWarm({ key: `${nextKey}:${nextHevc ? "hevc" : "main"}`, streamUrl: nextStream });
+    }
     if (hasNextEp && duration > 15 && duration - t <= 5 && duration - t > 0.2 && nextEpDismissedKey !== playKey) {
       if (!nextEpPrompt) setNextEpPrompt(true);
     } else if (nextEpPrompt) {
