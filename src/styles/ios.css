@@ -78,26 +78,11 @@
 .ios-image-error { position:absolute; inset:0; display:grid; place-items:center; background:var(--p-s3); color:var(--p-dim); font-size:24px; font-weight:600; letter-spacing:2px; }
 .ios-media-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:24px 14px; align-items:start; }
 .ios-media-grid.is-wide { grid-template-columns:repeat(auto-fill,minmax(164px,1fr)); gap:28px 22px; }
-/* ===== 长列表：第 9 项起跳过视口外的渲染（上游 #458）=====
-   实测（390dp / 2 列，scripts/perf-v313.mjs 的 geometry）：海报卡 265px、榜单行 98px。
-   前 8 项 = 4 行 ≈ 1156px，比一屏 844px 还高，所以首屏和回滑看到的内容永远是真渲染的，
-   第 9 项起才交给 content-visibility 省掉离屏节点的样式/布局/绘制。
-   contain-intrinsic-size 写两条：老内核（Chrome 87）不认 `auto <len>` 关键字，吃定值兜底
-   （否则离屏项塌成 0 高，滚动位置会跳）；新内核用 auto 记住上次的真实高度。 */
-.ios-media-grid>*:nth-child(n+9),
-.hg-rank-row-v2:nth-child(n+9) {
-  content-visibility: auto;
-}
-.ios-media-grid>*:nth-child(n+9) {
-  contain-intrinsic-size: 265px;
-  contain-intrinsic-size: auto 265px;
-}
-.hg-rank-row-v2:nth-child(n+9) {
-  /* contain-intrinsic-size 量的是**内容盒**：榜单行 border-box 高 98px，
-     减去 padding 10×2 与 border 1×2 才是 76px（写成 98 会撑成 120px，实测跳了 1529px）。 */
-  contain-intrinsic-size: 76px;
-  contain-intrinsic-size: auto 76px;
-}
+/* 3.1.3 组 F2（长列表 content-visibility）实测后删除：
+   Chromium/安卓 WebView 上帧时间一分没涨（10 次上滑全满帧、0 掉帧、0 长任务），
+   只把 style+layout 记账从 10.7ms 换成 100ms（每屏 reveal 补一次重算）。
+   留档数据：scripts/perf-v313.mjs + /opt/data/workspace/v313-home-render.md。
+   上游 #458 的这条收益对象是 WKWebView，本仓无 iOS 环境可证，故不带上线。 */
 .ios-poster { display:flex; flex-direction:column; align-items:stretch; text-align:left; padding:0; width:100%; min-width:0; background:none; border:0; border-radius:18px; }
 /* 多选（上游 #168）：长按进入，选中用内描边而不是外框，避免撑动网格 */
 .ios-poster.has-long-press { -webkit-user-select:none; user-select:none; -webkit-touch-callout:none; }
