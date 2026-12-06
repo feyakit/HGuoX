@@ -338,7 +338,14 @@ async fn download_image(
         let kind = image_kind(&hit).unwrap_or("image/jpeg");
         return Ok((kind.to_string(), hit));
     }
-    let (_, bytes) = fetch_bytes(url).await?;
+    let (_, bytes) = match fetch_bytes(url).await {
+        Ok(value) => value,
+        Err(error) => {
+            /* 网络层失败可能是图片 CDN 又换了域名：作废缓存，下次 api_home 重新探测。 */
+            crate::image_cdn::invalidate(url, &error);
+            return Err(error);
+        }
+    };
     let plain = if image_kind(&bytes).is_some() {
         bytes
     } else {

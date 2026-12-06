@@ -6,6 +6,7 @@ mod cache;
 mod channel_page;
 mod edge_crypto;
 mod env;
+mod image_cdn;
 #[cfg(target_os = "ios")]
 mod ios_layout;
 #[cfg(any(target_os = "ios", test))]
@@ -119,6 +120,7 @@ pub fn run() {
                 let _ = std::fs::create_dir_all(&dir);
                 // 上次选择的线路（设置 → 线路）在启动时恢复
                 net::bind_base(&dir);
+                image_cdn::bind(&dir);
                 lines::bind(&dir);
                 line_health::bind(&dir);
                 playback_log::bind(&dir);

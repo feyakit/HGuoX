@@ -1428,6 +1428,16 @@ pub async fn api_home(state: State<'_, Api>) -> Result<Value, String> {
         .map(|items| items.iter().filter(|item| item.is_object()).cloned().collect())
         .unwrap_or_default();
 
+    /* banner 的 image 是站内相对路径（/upload_01/...），实际文件在图片 CDN 上；
+       域名**不写死**：先看接口里有没有现成的图片域名，没有就按候选表探测一次并缓存
+       （上游 2026-12 把 CDN 从 pic.qnlycc.cn 换到 pic.adjykj.com，写死那版 hero 全空）。
+       详见 [`crate::image_cdn`]。 */
+    let sample = banners
+        .iter()
+        .find_map(|banner| banner.get("image").and_then(Value::as_str))
+        .unwrap_or("");
+    let cdn = crate::image_cdn::resolve(&value, sample).await;
+
     let items: Vec<Value> = banners
         .iter()
         .filter_map(|banner| {
@@ -1436,10 +1446,9 @@ pub async fn api_home(state: State<'_, Api>) -> Result<Value, String> {
                 return None;
             }
             let raw_image = banner.get("image").and_then(Value::as_str).unwrap_or("");
-            /* 官网 banner 的 image 是站内相对路径（/upload_01/...），实际文件在图片 CDN 上；
-               详情里的 cover 是带签名的完整地址，补全回来后再优先用它。 */
+            /* 已带 http(s):// 的原样用；相对路径才拼 CDN origin。 */
             let image = (!raw_image.trim().is_empty())
-                .then(|| format!("https://pic.qnlycc.cn{}", raw_image.trim()))
+                .then(|| crate::image_cdn::absolute(&cdn, raw_image))
                 .unwrap_or_default();
             if image.is_empty() {
                 return None;
