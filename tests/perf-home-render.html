@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>perf · v3.1.3 home render</title>
+    <!-- 渲染次数计数器要在 cards.tsx 的组件体第一次执行前存在（脚本注入版才有值） -->
+    <script>
+      window.__cardRenders = { MediaCard: 0, WaterfallCard: 0, RowCard: 0, RankRow: 0 };
+      window.__longTasks = [];
+      try {
+        new PerformanceObserver(list => {
+          for (const entry of list.getEntries()) window.__longTasks.push(Math.round(entry.duration));
+        }).observe({ type: "longtask", buffered: true });
+      } catch { /* 老内核没有 longtask */ }
+    </script>
+    <style>
+      html, body, #root { margin: 0; height: 100%; background: #0a0b14; }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="./perf-home-render.tsx"></script>
+  </body>
+</html>

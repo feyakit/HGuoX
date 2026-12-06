@@ -78,6 +78,11 @@
 .ios-image-error { position:absolute; inset:0; display:grid; place-items:center; background:var(--p-s3); color:var(--p-dim); font-size:24px; font-weight:600; letter-spacing:2px; }
 .ios-media-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:24px 14px; align-items:start; }
 .ios-media-grid.is-wide { grid-template-columns:repeat(auto-fill,minmax(164px,1fr)); gap:28px 22px; }
+/* 3.1.3 组 F2（长列表 content-visibility）实测后删除：
+   Chromium/安卓 WebView 上帧时间一分没涨（10 次上滑全满帧、0 掉帧、0 长任务），
+   只把 style+layout 记账从 10.7ms 换成 100ms（每屏 reveal 补一次重算）。
+   留档数据：scripts/perf-v313.mjs + /opt/data/workspace/v313-home-render.md。
+   上游 #458 的这条收益对象是 WKWebView，本仓无 iOS 环境可证，故不带上线。 */
 .ios-poster { display:flex; flex-direction:column; align-items:stretch; text-align:left; padding:0; width:100%; min-width:0; background:none; border:0; border-radius:18px; }
 /* 多选（上游 #168）：长按进入，选中用内描边而不是外框，避免撑动网格 */
 .ios-poster.has-long-press { -webkit-user-select:none; user-select:none; -webkit-touch-callout:none; }
@@ -770,3 +775,22 @@ html[data-fx="low"] .ios-empty { animation: none; }
 .tag-page-pin.hg-sub-btn[aria-pressed="true"] { background:rgba(124,92,255,.22); border-color:rgba(124,92,255,.45); color:#c4b5fd; }
 .tag-page-pin-icon { transform:rotate(0deg); transition:transform 180ms cubic-bezier(.2,.8,.2,1); }
 .tag-page-pin.hg-sub-btn[aria-pressed="true"] .tag-page-pin-icon { transform:rotate(-45deg); }
+
+/* ===== 安卓 / 鸿蒙：弹层不做毛玻璃（上游 #458）=====
+   真机上弹层背后的视频每帧都在变，backdrop-filter 要把整块背景回读 + 模糊一遍，
+   于是「弹层一开，背后视频就掉帧、机器发烫」。这里换成预置的实色 token
+   --ios-glass-solid（当前主题里是 #242424），和系统「降低透明度 / 不支持 backdrop-filter」时
+   用的是同一个颜色——那本来就是这个 App 已经验收过的观感，不是新配色。
+   ::before 的高光、1px 描边、投影全部保留，所以不是「突变」成一块死板。
+   iOS 仍然走毛玻璃（Apple 的合成器对 blur 有硬件路径）。 */
+:is(.plat-android,.plat-harmony) .ios-dialog,
+:is(.plat-android,.plat-harmony) .ios-toast-host>div {
+  background: var(--ios-glass-solid);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+/* 半屏 sheet 的开场底色是接近不透明的 #121317；去掉模糊后要给它自己的实色，
+   否则会被上面那条更亮的 token 提亮，视觉上变成两个调子。 */
+:is(.plat-android,.plat-harmony) .ios-overlay-sheet .ios-dialog {
+  background: rgb(18 19 23);
+}
