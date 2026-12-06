@@ -351,6 +351,9 @@ try {
       await page.screenshot({ path: join(output, "ui-portrait-contain-controls.png") });
       report.data.uiShotFit = fitNow;
       assert.equal(fitNow, "contain", `交付图里应是 contain，实际 ${fitNow}`);
+      /* 控件层 3s 自动收起：截图 + 两次点击之后可能正好跨过这条线，
+         这里显式唤回，避免把「控件层已收起」误判成「按钮没了」。 */
+      await setControls(true);
       const icon = await page.evaluate(() => {
         const b = document.querySelector('[data-hg-control="fit-mode"]');
         return { paths: b.querySelectorAll("svg path, svg rect").length, aria: b.getAttribute("aria-label") };
