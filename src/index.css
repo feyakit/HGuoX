@@ -105,13 +105,31 @@ button { cursor: pointer; font-family: inherit; }
 .a-page-out { animation: kf-page-out .2s cubic-bezier(.4,0,1,1) both; }
 @keyframes kf-win-in { from{opacity:0;transform:translate3d(0,10px,0) scale(.992)} to{opacity:1;transform:translate3d(0,0,0) scale(1)} }
 .shimmer {
-  /* 静态深色骨架：原来 1.4s infinite 的浅色扫光在 iOS 长列表里会持续触发合成，
-     滚动时整页闪；这里改成不动的一块，颜色上限 #1A1A1E（黑主题下不会看成"白块"）。 */
+  /* 静态深色底：颜色上限 #1A1A1E（黑主题下不会看成"白块"）。 */
   background-color: #141418;
   background-image: linear-gradient(110deg, #141418 0%, #1a1a1e 50%, #141418 100%);
   background-size: 200% 100%;
-  animation: none;
+  /* contain:paint 干两件事：
+     ① 把自己变成 ::after 的包含块，扫光不用给 .shimmer 加 position（那会压掉 .absolute
+        这类工具类，让「封面上的整层骨架」掉进文档流）；
+     ② 扫光被裁在骨架块内，块外一行都不重绘。 */
+  contain: paint;
 }
+/* 扫光：原来是 background-position 动画，每帧重绘整块渐变（长列表里几十个骨架同时动 =
+   每帧全屏 paint，iOS 上直接整页闪）。改成 ::after 只动 transform，合成器平移图层，
+   主线程零重绘、零 layout。 */
+.shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  /* 扫光峰值 #212127：比骨架底 #141418 亮 13 阶，肉眼看得见"在动"，但离原来的浅灰扫光
+     还差得远（那条才是滚动时的"白块"）。 */
+  background: linear-gradient(110deg, transparent 25%, #212127 50%, transparent 75%);
+  transform: translate3d(-100%, 0, 0);
+  animation: kf-shimmer-sweep 1.5s linear infinite;
+}
+@keyframes kf-shimmer-sweep { from { transform: translate3d(-100%, 0, 0); } to { transform: translate3d(100%, 0, 0); } }
 @keyframes kf-shimmer { from { background-position: 120% 0; } to { background-position: -120% 0; } }
 @keyframes kf-spin { to{transform:rotate(360deg)} }
 @keyframes kf-toast { from{opacity:0;transform:translate3d(0,10px,0) scale(.97)} to{opacity:1;transform:translate3d(0,0,0) scale(1)} }
@@ -119,6 +137,8 @@ button { cursor: pointer; font-family: inherit; }
 .spinner { border: 3px solid rgba(255,255,255,.18); border-top-color: var(--p-primary); border-radius: 999px; animation: kf-spin .8s linear infinite; }
 @media (prefers-reduced-motion: reduce) {
   .pressable,.a-pop,.a-fade,.a-rise,.a-page-in,.a-page-out,.win-page-in,.a-toast { animation: none; transition: none; }
+  /* 扫光只是装饰：关掉比停在一半更像"加载中" */
+  .shimmer::after { animation: none; opacity: 0; }
 }
 
 /* ——— 进度滑杆 ——— */
@@ -849,9 +869,10 @@ html[data-fx="low"] .hg-scrim-dither { display: none; }
 }
 
 /* ===== 滚动期动效闸门（iOS 整页闪的加固）=====
-   滚动中只保留必要的合成，关掉无限 shimmer 与入场动画；150ms 停手后自动恢复。
-   iOS 上这些动画会让 WebKit 每帧重建层，表现为整页闪一下。 */
-html.is-scrolling .shimmer,
+   滚动中只保留必要的合成，关掉入场动画；150ms 停手后自动恢复。
+   iOS 上这些动画会让 WebKit 每帧重建层，表现为整页闪一下。
+   shimmer 已经不在这条闸门里：扫光改成 ::after + translate3d 后是纯合成动画
+   （主线程零重绘），滚动中不需要再关它。 */
 html.is-scrolling .hg-stagger > *,
 html.is-scrolling .hg-crossfade,
 html.is-scrolling .ios-image-error { animation: none !important; }
