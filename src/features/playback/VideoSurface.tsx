@@ -1,8 +1,8 @@
-import { useContext, useEffect, useLayoutEffect, useImperativeHandle, useRef, forwardRef, useState } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useImperativeHandle, useRef, forwardRef, useState } from "react";
 import Hls from "hls.js";
 import AmbientGlow from "./AmbientGlow";
-import { disposeBalanceVolume, setBalanceVolume } from "./balanceVolume";
-import { platform } from "../../shared/api/api";
+import { disposeBalanceVolume, setBalanceVolume, setElementVolume } from "./balanceVolume";
+import { isMobile, platform } from "../../shared/api/api";
 import { PageCoveredContext } from "../../shared/model/pageVisibility";
 import { connectNativeMedia, playbackSource } from "./mediaTransport";
 import { mediaErrorMessage } from "./mediaErrors";
@@ -23,6 +23,77 @@ import { forgetHlsTaskLoops, syncHlsTaskLoops } from "./hlsTaskLoop";
  */
 export function nearEndReached(duration: number, currentTime: number): boolean {
   return Number.isFinite(duration) && duration > 1 && currentTime > duration - 0.3;
+}
+
+/* ── 3.2.0 第二批（A5 #594 / A6 #549 / #552）常量 ───────────────────────────
+   全部照上游 a8d7c8ef / a41492f8 / db1ecd53 的取值，不改语义：
+   · PAUSE_STOP_LOAD_GRACE_MS：暂停多久后停流（6s）
+   · PAUSE_STOP_LOAD_MAX_MS：暂停的硬上限，缓冲没攒够也停（12s）
+   · PAUSE_RESUME_BUFFER_SECS：停流前至少要留这么多秒能干播完（续播不黑的关键）
+*/
+const PAUSE_STOP_LOAD_GRACE_MS = 6000;
+const PAUSE_STOP_LOAD_MAX_MS = 12000;
+const PAUSE_RESUME_BUFFER_SECS = 6;
+
+/**
+ * 低内存设备（≤2GB）：缓冲按最小档，避免 MSE 前置缓冲把解码器内存顶穿。
+ * `deviceMemory` 只有 Chromium 系有（安卓 WebView / iOS WKWebView 新版都有，缺省按 4GB 算）。
+ */
+const LOW_MEM_DEVICE = isMobile
+  && (((typeof navigator !== "undefined" ? (navigator as Navigator & { deviceMemory?: number }).deviceMemory : undefined) ?? 4) <= 2);
+
+/** 元素当前播放位置之后已经缓冲了多少秒（跨 buffer 段找 currentTime 所在的那段）。 */
+function bufferedAheadSeconds(video: HTMLVideoElement): number {
+  const ranges = video.buffered;
+  if (!ranges || ranges.length === 0) return 0;
+  const t = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+  for (let i = 0; i < ranges.length; i += 1) {
+    const start = ranges.start(i);
+    const end = ranges.end(i);
+    if (t >= start - 0.5 && t <= end + 0.5) return Math.max(0, end - t);
+  }
+  return 0;
+}
+
+/**
+ * 目标时间点是否已经缓冲好（上游 #594 的 `isTimeBuffered`）。
+ * 末尾 0.1s 的容差是给「片尾最后一片被截短」用的：`buffered.end < duration` 但已经能播。
+ */
+function isTimeBuffered(video: HTMLVideoElement, target: number): boolean {
+  const buffered = video.buffered;
+  if (!buffered || buffered.length === 0) return false;
+  const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+  for (let i = 0; i < buffered.length; i += 1) {
+    const start = buffered.start(i);
+    const end = buffered.end(i);
+    if (target >= start - 0.1 && (target <= end - 0.1 || (dur > 0 && end >= dur - 0.5 && target <= end + 0.1))) return true;
+  }
+  return false;
+}
+
+/**
+ * 目标时间点是否正被一个**在途**分片覆盖（上游 #594 的 `isInFlightFragCovering`）。
+ * 起播后第一片还没落地时 seek 到 0 附近，如果这时 `startLoad()` 会把在途首片 abort 掉，
+ * 等于白扔掉已经下了一半的字节（切成两条 206、首帧更慢）——这正是「seek 中止首片」。
+ */
+function isInFlightFragCovering(hls: Hls, target: number): boolean {
+  const frag = hls.inFlightFragments?.main?.frag;
+  if (!frag || !Number.isFinite(frag.start)) return false;
+  const duration = Number.isFinite(frag.duration) ? frag.duration : 0;
+  return target >= frag.start - 0.5 && target <= frag.start + duration + 0.5;
+}
+
+/** 暂停时「现在就停流」安不安全：手上还有 ≥6s 能干播完（或已经到片尾）。 */
+function hasPauseResumeBuffer(video: HTMLVideoElement): boolean {
+  if (video.ended) return true;
+  const ahead = bufferedAheadSeconds(video);
+  if (ahead >= PAUSE_RESUME_BUFFER_SECS) return true;
+  const d = video.duration;
+  if (Number.isFinite(d) && d > 0) {
+    const remaining = Math.max(0, d - video.currentTime);
+    if (remaining <= 0.5 || ahead >= Math.max(0, remaining - 0.5)) return true;
+  }
+  return false;
 }
 
 export type VideoHandle = {
@@ -103,6 +174,99 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
      「线路全部不可用」要不要弹（正在播就只写日志）。 */
   usePlaybackSignal(videoRef, active);
 
+  /* ── A6 #549：暂停 6s（最长 12s）后 hls.stopLoad()，暂停期间不再拉分片 ──────────
+     改前只有「页面失活」会停流（usePlaybackActivity.ts:47），暂停时 loadingEnabled 仍为真，
+     hls 会顺着 FRAG_LOADED 一节一节往下拖到缓冲上限（18s），暂停 1 分钟等于白拉半分钟流量。
+     停流前先看手上还剩多少：`buffered.ahead >= 6s`（或已到片尾）才在 6s 时停，
+     否则等到 12s 硬上限——这两个数字是「续播不黑」的全部依据。 */
+  const activityRef = useRef(activity);
+  activityRef.current = activity;
+  const pauseStopTimerRef = useRef<number | undefined>(undefined);
+  const pauseStopHardTimerRef = useRef<number | undefined>(undefined);
+  const pauseStopGraceElapsedRef = useRef(false);
+  const stoppedByPauseRef = useRef(false);
+
+  const clearPauseStopTimers = useCallback(() => {
+    if (pauseStopTimerRef.current !== undefined) { window.clearTimeout(pauseStopTimerRef.current); pauseStopTimerRef.current = undefined; }
+    if (pauseStopHardTimerRef.current !== undefined) { window.clearTimeout(pauseStopHardTimerRef.current); pauseStopHardTimerRef.current = undefined; }
+    pauseStopGraceElapsedRef.current = false;
+  }, []);
+
+  const maybeStopLoadForPause = useCallback((reason: string) => {
+    const hls = hlsRef.current;
+    const v = videoRef.current;
+    if (
+      !hls || !v
+      || !hls.levels.length || !hls.loadingEnabled
+      || !v.paused || v.seeking
+      || suspendedRef.current
+      || !activityRef.current.isActive()
+    ) {
+      clearPauseStopTimers();
+      return;
+    }
+    clearPauseStopTimers();
+    stoppedByPauseRef.current = true;
+    try { hls.stopLoad(); } catch { /* ignore */ }
+    trace("hls.pause_stop_load", { reason, buffered_ahead: Number(bufferedAheadSeconds(v).toFixed(2)) });
+  }, [clearPauseStopTimers, trace]);
+
+  const schedulePauseStop = useCallback(() => {
+    const hls = hlsRef.current;
+    const v = videoRef.current;
+    if (
+      !hls || !v
+      || !hls.levels.length || !hls.loadingEnabled
+      || !v.paused || v.seeking
+      || suspendedRef.current
+      || !activityRef.current.isActive()
+    ) return;
+    if (pauseStopTimerRef.current !== undefined || pauseStopHardTimerRef.current !== undefined) return;
+    pauseStopGraceElapsedRef.current = false;
+    pauseStopTimerRef.current = window.setTimeout(() => {
+      pauseStopTimerRef.current = undefined;
+      const curHls = hlsRef.current;
+      const curV = videoRef.current;
+      if (
+        curHls !== hls || !curV
+        || !curHls.levels.length || !curHls.loadingEnabled
+        || !curV.paused || curV.seeking
+        || suspendedRef.current
+        || !activityRef.current.isActive()
+      ) {
+        clearPauseStopTimers();
+        return;
+      }
+      pauseStopGraceElapsedRef.current = true;
+      if (hasPauseResumeBuffer(curV)) maybeStopLoadForPause("grace_buffered");
+    }, PAUSE_STOP_LOAD_GRACE_MS);
+    pauseStopHardTimerRef.current = window.setTimeout(() => {
+      pauseStopHardTimerRef.current = undefined;
+      if (hlsRef.current !== hls) return;
+      maybeStopLoadForPause("max_grace");
+    }, PAUSE_STOP_LOAD_MAX_MS);
+  }, [clearPauseStopTimers, maybeStopLoadForPause]);
+
+  /** 续播：只有「我们自己停的」或显式给了目标时间才重新 startLoad，别替 hls 决定它的加载状态。 */
+  const resumeLoadFromPause = useCallback((targetTime?: number) => {
+    clearPauseStopTimers();
+    const wasStoppedByPause = stoppedByPauseRef.current;
+    stoppedByPauseRef.current = false;
+    const hls = hlsRef.current;
+    const v = videoRef.current;
+    if (
+      !hls || !v
+      || !hls.levels.length || hls.loadingEnabled
+      || suspendedRef.current
+      || !activityRef.current.isActive()
+    ) return;
+    if (!wasStoppedByPause && targetTime === undefined && v.paused) return;
+    const target = targetTime !== undefined && Number.isFinite(targetTime)
+      ? targetTime
+      : (v.currentTime > 0 ? v.currentTime : (hls.config.startPosition >= 0 ? hls.config.startPosition : -1));
+    try { hls.startLoad(target); trace("hls.pause_resume_load", { target }); } catch { /* ignore */ }
+  }, [clearPauseStopTimers, trace]);
+
   useEffect(() => {
     const v = videoRef.current;
     if (!v) return;
@@ -155,7 +319,15 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
       const dur = v.duration && Number.isFinite(v.duration) ? v.duration : 0;
       const target = dur > 0 ? Math.max(0, Math.min(dur - 0.15, t)) : Math.max(0, t);
       requestSeek(target, source);
-      if (hlsRef.current) { try { hlsRef.current.startLoad(target); } catch { /* ignore */ } }
+      clearPauseStopTimers();
+      stoppedByPauseRef.current = false;
+      /* A5 #594：seek 不再无条件 startLoad。目标已经在缓冲里、或者正被一个在途分片覆盖时
+         重开加载等于把那一半字节扔掉重下（起播后立刻 seek 到 0 附近就是这个场景），
+         首帧反而更慢。只有「没在加载」或「目标什么都没盖住」才真的重开。 */
+      const hls = hlsRef.current;
+      if (hls && (!hls.loadingEnabled || (!isTimeBuffered(v, target) && !isInFlightFragCovering(hls, target)))) {
+        try { hls.startLoad(target); } catch { /* ignore */ }
+      }
       const resume = !v.paused;
       try { v.currentTime = target; trace("seek.assigned", { target, source }); }
       catch (e) { trace("seek.rejected", { error_name: (e as Error).name }); throw e; }
@@ -170,6 +342,8 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
       if (!v) return;
       nearEndFiredRef.current = false;
       requestSeek(0, "replay");
+      clearPauseStopTimers();
+      stoppedByPauseRef.current = false;
       if (hlsRef.current) { try { hlsRef.current.startLoad(0); } catch { /* ignore */ } }
       try { v.currentTime = 0; trace("replay.rewind"); }
       catch (e) { trace("replay.rejected", { error_name: (e as Error).name }); }
@@ -178,8 +352,8 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
     trace,
     rate: (r: number) => { const v = videoRef.current; if (v) v.playbackRate = r; },
     mute: (m: boolean) => { const v = videoRef.current; if (v) v.muted = m; },
-    volume: (vol: number) => { const v = videoRef.current; if (v) v.volume = vol; },
-  }), []);
+    volume: (vol: number) => { const v = videoRef.current; if (v) setElementVolume(v, vol); },
+  }), [clearPauseStopTimers]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -204,7 +378,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
     const applySettings = () => {
       const v = videoRef.current;
       if (!v) return;
-      v.volume = volume;
+      setElementVolume(v, volume);
       v.muted = muted;
       v.playbackRate = rate;
     };
@@ -223,9 +397,13 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
         preferManagedMediaSource: false,
         autoStartLoad: false,
         startPosition: resume?.time ?? -1,
-        maxBufferLength: 30,
-        maxMaxBufferLength: 60,
-        backBufferLength: 30,
+        /* #552（只搬配置，不搬 Hls 实例池）：移动端 18s / 32s / 回看 12s，低内存设备 20MB / 12 / 20 / 6。
+           桌面（浏览器 dev/preview）保留原来的 30 / 60 / 30。上游 db1ecd53 的同一组数字。 */
+        ...(LOW_MEM_DEVICE
+          ? { maxBufferSize: 20_000_000, maxBufferLength: 12, maxMaxBufferLength: 20, backBufferLength: 6 }
+          : isMobile
+            ? { maxBufferSize: 30_000_000, maxBufferLength: 18, maxMaxBufferLength: 32, backBufferLength: 12 }
+            : { maxBufferLength: 30, maxMaxBufferLength: 60, backBufferLength: 30 }),
         maxBufferHole: 0.5,
         nudgeOffset: 0.25,
         nudgeMaxRetry: 6,
@@ -292,7 +470,15 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
         if (autoPlay && !resume) activity.play("manifest_autoplay", true);
         syncTaskLoops();
       });
-      hls.on(Hls.Events.FRAG_BUFFERED, () => { recovery.buffered(); syncTaskLoops(); });
+      hls.on(Hls.Events.FRAG_BUFFERED, () => {
+        recovery.buffered();
+        /* 暂停中刚落地的一片可能正好把缓冲攒够 6s：这时立刻停流，别等 12s 硬上限 */
+        const el = videoRef.current;
+        if (pauseStopGraceElapsedRef.current && el && el.paused && !el.seeking && hasPauseResumeBuffer(el)) {
+          maybeStopLoadForPause("buffer_ready");
+        }
+        syncTaskLoops();
+      });
       hls.on(Hls.Events.ERROR, (_e, data) => recovery.error(data));
     } else {
       disconnectNative = connectNativeMedia(video, source, {
@@ -303,6 +489,8 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
     }
 
     return () => {
+      clearPauseStopTimers();
+      stoppedByPauseRef.current = false;
       const releasingCovered = suspendedRef.current && latestSource.current === src;
       if (releasingCovered) proxyRecovery.stash("page_covered");
       attachedSource.current = null;
@@ -328,7 +516,16 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
     recoveryRef.current?.activityChanged();
     // 活跃/被压住切换后重新校准 hls 内部 TaskLoop（不活跃就该停表）
     syncTaskLoopsRef.current();
-  }, [active]);
+    /* 页面失活由 usePlaybackActivity 直接 stopLoad；**恢复活跃时如果仍是暂停态**，
+       要把「暂停 6s 停流」重新排上（否则从列表页回来停在那儿会一直拉流）。 */
+    if (!active) {
+      clearPauseStopTimers();
+      stoppedByPauseRef.current = false;
+    } else {
+      const v = videoRef.current;
+      if (v && v.paused && !v.seeking && hlsRef.current?.levels.length && hlsRef.current.loadingEnabled) schedulePauseStop();
+    }
+  }, [active, clearPauseStopTimers, schedulePauseStop]);
 
   // iOS 内联播放：部分 WKWebView 只认 HTML 属性
   useEffect(() => {
@@ -337,11 +534,11 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
   }, []);
 
   useEffect(() => { if (videoRef.current) videoRef.current.muted = muted; }, [muted]);
-  useEffect(() => { if (videoRef.current) videoRef.current.volume = volume; }, [volume]);
+  useEffect(() => { if (videoRef.current) setElementVolume(videoRef.current, volume); }, [volume]);
   useEffect(() => { if (videoRef.current) videoRef.current.playbackRate = rate; }, [rate]);
 
   const reapply = (v: HTMLVideoElement) => {
-    v.volume = volume;
+    setElementVolume(v, volume);
     v.muted = muted;
     v.playbackRate = rate;
   };
@@ -383,7 +580,10 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
       /* 注意：项目里并没有 .bg-black 这个工具类（构建产物里查不到），
          <video> 的黑底是浏览器默认样式。所以这里必须用内联样式显式改掉，
          否则 letterbox 下视频会自己把整块舞台涂黑，把下面的虚化盖死。 */
-      style={{ opacity: ready ? 1 : 0, transition: "opacity .35s", ...(transparentBg || ambientGlow ? { backgroundColor: "transparent" } : null) }}
+      /* A5 #594：改前是双向 350ms —— 未就绪那一侧也带过渡，换集瞬间会先把上一集的画面
+         淡出成白/黑底再淡入，用户看到的是「闪一下」。现在未就绪直接 none（瞬间归零），
+         只有就绪这一侧留 120ms 单向淡入。 */
+      style={{ opacity: ready ? 1 : 0, transition: ready ? "opacity .12s ease-out" : "none", ...(transparentBg || ambientGlow ? { backgroundColor: "transparent" } : null) }}
       className={`relative z-[1] w-full h-full ${transparentBg || ambientGlow ? "hg-video-transparent" : ""} ${fit === "cover" ? "object-cover" : "object-contain"} ${className}`}
       onLoadedData={(e) => {
         const v = e.target as HTMLVideoElement;
@@ -407,14 +607,39 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
         onDuration?.(v.duration || 0);
         reportSize(v);
       }}
-      onPlay={() => { if (activity.isActive()) onPlaying?.(); }}
-      onPause={() => onPause?.()}
+      onCanPlay={(e) => {
+        /* HAVE_CURRENT_DATA 以上就认为「有画面了」：iOS/Android 有些内核 loadeddata 来得晚，
+           只认 loadeddata 会让 fadeIn 一直停在 opacity:0。上游 #594 同一处。 */
+        const v = e.target as HTMLVideoElement;
+        if (v.readyState >= 2) setReady(true);
+      }}
+      onPlay={(e) => {
+        const v = e.target as HTMLVideoElement;
+        resumeLoadFromPause();
+        /* A5 #594：`play` 只代表「播放请求被接受」，不代表已经有画面。改前这里无条件
+           onPlaying → 外层先把转圈灭掉，随后 `waiting` 再把它点亮，就是「转圈先灭再亮」。
+           现在必须有货可播（readyState>=3）且不在 seek 中才报。 */
+        if (activity.isActive()) {
+          if (v.readyState >= 3 && !v.seeking) onPlaying?.();
+        }
+      }}
+      onPause={() => { schedulePauseStop(); onPause?.(); }}
       onWaiting={() => onWaiting?.()}
+      onSeeking={(e) => {
+        /* 用户拖原生进度条 / PiP 里 seek：如果此刻是我们停过流，按新位置续上 */
+        resumeLoadFromPause((e.target as HTMLVideoElement).currentTime);
+      }}
+      onSeeked={(e) => {
+        if ((e.target as HTMLVideoElement).paused) schedulePauseStop();
+      }}
       onPlaying={(e) => {
+        clearPauseStopTimers();
+        stoppedByPauseRef.current = false;
+        setReady(true);
         reportSize(e.target as HTMLVideoElement);
         if (activity.isActive()) onPlaying?.();
       }}
-      onEnded={() => { if (activity.isActive()) onEnded?.(); }}
+      onEnded={() => { schedulePauseStop(); if (activity.isActive()) onEnded?.(); }}
       onError={handleVideoError}
     />
     </div>

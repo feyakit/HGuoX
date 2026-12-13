@@ -54,6 +54,16 @@ export type BalanceVolumeMetrics = {
   reductionDb: number;
 };
 
+/** 音量写入容差（上游 #549）：同一值反复赋值会让元素每帧派发一次 volumechange，
+    平衡音量的补偿路径于是跟着抖（听感上是「噗」的一下），也会把 iOS 的 audio session 重新协商。 */
+export const VOLUME_EPSILON = 0.001;
+
+/** 元素音量的唯一写入口：夹到 [0,1] 并且变化小于 1e-3 就不写。 */
+export function setElementVolume(video: HTMLVideoElement, target: number): void {
+  const next = Number.isFinite(target) ? Math.max(0, Math.min(1, target)) : 1;
+  if (Math.abs(video.volume - next) > VOLUME_EPSILON) video.volume = next;
+}
+
 const TARGET_RMS_DB = -19;
 const GATE_DB = -55;
 const MAX_BOOST_DB = 28;

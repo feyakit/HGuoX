@@ -246,6 +246,8 @@ export default function EpisodePlayer({ videoIds, startIndex = 0, title = "", mo
       return g.active && !g.paused && !!g.playingKey && g.playingKey === g.playKey
         && document.visibilityState === "visible";
     },
+    /* A6 #549：预热前先看**当前集自己**攒够缓冲没有（<4s 就等等，别跟自己抢带宽） */
+    video: () => videoRef.current?.el() ?? null,
   }), []);
   /* 离开播放页时把在途的预热掐掉：别让一条没人要的下载跟着用户回到列表页 */
   useEffect(() => () => preheater.reset(), [preheater]);
@@ -800,7 +802,8 @@ export default function EpisodePlayer({ videoIds, startIndex = 0, title = "", mo
       const nextKey = `${curId}:${curEp + 1}`;
       const nextHevc = preferHevc && hevcUrls[nextKey] ? hevcUrls[nextKey] : "";
       const nextStream = nextHevc || playUrls[nextKey] || "";
-      if (nextStream) preheater.maybeWarm({ key: `${nextKey}:${nextHevc ? "hevc" : "main"}`, streamUrl: nextStream });
+      /* scope = 剧 id：换剧就把上一部在途的预热掐掉并清账（A6 的「按活跃组收敛」） */
+      if (nextStream) preheater.maybeWarm({ key: `${nextKey}:${nextHevc ? "hevc" : "main"}`, streamUrl: nextStream, scope: String(curId) });
     }
     if (hasNextEp && duration > 15 && duration - t <= 5 && duration - t > 0.2 && nextEpDismissedKey !== playKey) {
       if (!nextEpPrompt) setNextEpPrompt(true);

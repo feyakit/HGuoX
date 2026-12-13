@@ -25,6 +25,40 @@ const ATTEMPT_COOLDOWN_MS = 1500;
 /** 单次预热的整体超时：链路慢就放弃，别挂着占带宽。 */
 const PREHEAT_TIMEOUT_MS = 12_000;
 
+/* ── 3.2.0 第二批（A6 #549：预热按活跃组收敛）────────────────────────────────
+   改前：只要「片尾 18s 内 + 在播」就热，不看当前集自己还有没有缓冲。连看两集时，第 N 集片尾
+   那一热会和第 N+1 集的起播首片抢同一条带宽，还会把本地代理缓存里刚放下的片段挤掉。
+   现在三道闸：① 当前集平稳缓冲（ahead>=4s、非暂停/seek/ended）才热；② 活跃组（剧 id）一变
+   就清账 + 掐掉在途；③ 记账只留最近 24 条，逛一天也不会越积越多。 */
+export const PREHEAT_MIN_BUFFER_SECS = 4;
+export const PREHEAT_MAX_ATTEMPTED = 24;
+
+/** 当前位置之后已缓冲多少秒（跨段找包含 currentTime 的那一段）。 */
+export function getBufferedAheadSeconds(video: HTMLVideoElement): number {
+  const ranges = video.buffered;
+  if (!ranges || ranges.length === 0) return 0;
+  const t = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+  for (let i = 0; i < ranges.length; i += 1) {
+    const start = ranges.start(i);
+    const end = ranges.end(i);
+    if (t >= start - 0.5 && t <= end + 0.5) return Math.max(0, end - t);
+  }
+  return 0;
+}
+
+/** 当前集是否「平稳在播」：预热的前提，也是「不与正在播的那一集抢带宽」的判据。 */
+export function isVideoBufferedSmoothly(video: HTMLVideoElement, minAheadSeconds = PREHEAT_MIN_BUFFER_SECS): boolean {
+  if (video.paused || video.seeking || video.ended || video.readyState < 3) return false;
+  const ahead = getBufferedAheadSeconds(video);
+  if (ahead >= minAheadSeconds) return true;
+  const d = video.duration;
+  if (Number.isFinite(d) && d > 0) {
+    const remaining = Math.max(0, d - video.currentTime);
+    if (remaining <= 0.5 || ahead >= Math.max(0, remaining - 0.5)) return true;
+  }
+  return false;
+}
+
 export type HlsVariant = { uri: string; width: number; height: number; bandwidth: number };
 export type MediaEntry = { map: string; key: string; first: string };
 
@@ -118,11 +152,14 @@ type Deps = {
   targetPx: () => number;
   /** 允许预热吗（在播 / 未暂停 / 页面可见） */
   allowed: () => boolean;
+  /** 当前正在播的元素：用来判「它自己攒够缓冲了吗」（A6）。拿不到就退化成只看 allowed()。 */
+  video?: () => HTMLVideoElement | null;
 };
 
 export type Preheater = {
-  /** 当前集播到片尾 N 秒内时由播放器调用；同一集只生效一次 */
-  maybeWarm: (input: { key: string; streamUrl: string }) => void;
+  /** 当前集播到片尾 N 秒内时由播放器调用；同一集只生效一次。
+      `scope` = 活跃组（剧 id）：换了组就把记账清空、把在途的预热掐掉。 */
+  maybeWarm: (input: { key: string; streamUrl: string; scope?: string }) => void;
   /** 清空 attempted（换剧 / 换账号 / 换线路时用） */
   reset: () => void;
   /** 已尝试过的 key（测试与日志用） */
@@ -132,11 +169,23 @@ export type Preheater = {
 /** iOS/macOS 的媒体基址是自定义 scheme（`hg://`），JS 里 fetch 不管用，整条预热跳过。 */
 const FETCHABLE = LOCAL.startsWith("http");
 
+/** 记账只留最近 N 条（Set 保持插入序，从最旧的开始丢）。 */
+function rememberAttempted(set: Set<string>, key: string): void {
+  set.add(key);
+  while (set.size > PREHEAT_MAX_ATTEMPTED) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) break;
+    set.delete(oldest);
+  }
+}
+
 export function createPreheater(deps: Deps): Preheater {
   const attempted = new Set<string>();
   const log = deps.log || logLine;
   let lastAttempt = 0;
   let inflight: AbortController | null = null;
+  /** 本预热器当前所属的活跃组（剧 id）。换组 = 换一条缓存战线，旧账一律作废。 */
+  let scope = "";
 
   const fetchText = async (url: string, signal: AbortSignal) => {
     const res = await fetch(url, { cache: "force-cache", signal });
@@ -176,14 +225,30 @@ export function createPreheater(deps: Deps): Preheater {
   };
 
   return {
-    maybeWarm({ key, streamUrl }) {
+    maybeWarm({ key, streamUrl, scope: nextScope }) {
       if (!FETCHABLE || !streamUrl) return;
+      /* 活跃组变了：上一个组热到一半的那条现在没人要了，立刻掐掉（顺带清账，
+         不然来回切剧会一直判「这集热过」而不重热）。 */
+      if (nextScope && nextScope !== scope) {
+        scope = nextScope;
+        attempted.clear();
+        inflight?.abort();
+        inflight = null;
+        log(`[preheat] scope=${nextScope}`);
+      }
       if (attempted.has(key)) return;
       if (Date.now() - lastAttempt < ATTEMPT_COOLDOWN_MS) return;
       if (!deps.allowed()) return;
       const connection = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;
       if (connection?.saveData) return;
-      attempted.add(key);
+      /* A6：当前集自己还没攒够缓冲（<4s / 暂停 / seek / ended）就不热下一集 ——
+         这时热是跟自己抢带宽，还会把代理缓存里正在用的片段挤出去。 */
+      const current = deps.video?.();
+      if (current && !isVideoBufferedSmoothly(current)) {
+        log(`[preheat] skip buffered ahead=${getBufferedAheadSeconds(current).toFixed(1)}s`);
+        return;
+      }
+      rememberAttempted(attempted, key);
       lastAttempt = Date.now();
       inflight?.abort();
       const controller = new AbortController();
@@ -198,6 +263,7 @@ export function createPreheater(deps: Deps): Preheater {
       inflight?.abort();
       inflight = null;
       lastAttempt = 0;
+      scope = "";
     },
     attempted: () => [...attempted],
   };
