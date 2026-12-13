@@ -160,7 +160,16 @@ pub fn run() {
                 })
                 .build(),
         )
-        .register_asynchronous_uri_scheme_protocol("hg", |_app, request, responder| {
+        .register_asynchronous_uri_scheme_protocol("hg", |ctx, request, responder| {
+            /* iOS/macOS 的 WKURLSchemeTask 回调必须和 WebKit 主线程上的
+               stopURLSchemeTask 串行：在 Tokio 工作线程直接 respond()，与「用户快速切流 /
+               切集时的取消」竞态会让 WKWebView 僵死（白屏、点了没反应，只能杀进程）。
+               其他平台（Android/Windows/Linux 的 WebView2/WebKitGTK）本来就是这么用的，
+               路径一行不动。上游 #485。 */
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            let app = ctx.app_handle().clone();
+            #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+            let _ = ctx;
             let request_origin = request
                 .headers()
                 .get("Origin")
@@ -225,6 +234,12 @@ pub fn run() {
                     resp.headers_mut()
                         .insert("Access-Control-Allow-Origin", tauri::http::HeaderValue::from_static("*"));
                 }
+                #[cfg(any(target_os = "ios", target_os = "macos"))]
+                {
+                    // 投递失败（App 正在退出）就丢掉这次响应：WKWebView 自己会取消 task
+                    let _ = app.run_on_main_thread(move || responder.respond(resp));
+                }
+                #[cfg(not(any(target_os = "ios", target_os = "macos")))]
                 responder.respond(resp);
             });
         })

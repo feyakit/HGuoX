@@ -117,8 +117,12 @@ export const setEngine = (hls: Hls, name: string) => { engines.set(hls, name); }
 let hlsVersion = "?";
 export const noteHlsVersion = (version: string) => { hlsVersion = version; };
 export function mediaSnapshot(v: HTMLVideoElement, hls?: Hls | null) {
+  /* WebKitGTK 2.x（Linux 的 <video> 走 GStreamer）在 HAVE_METADATA 之前读 seekable 会把
+     duration 缓存成 0，之后整段播放的 duration 都是 0 —— 诊断本身把播放弄坏。上游 #583：
+     readyState < 1 时干脆不读 seekable。 */
+  const seekable = v.readyState >= 1 ? ranges(v.seekable) : [];
   return { time: round(v.currentTime), duration: round(v.duration), paused: v.paused, seeking: v.seeking, ready: v.readyState, network: v.networkState,
-    buffered: ranges(v.buffered), seekable: ranges(v.seekable), muted: v.muted, volume: v.volume, rate: v.playbackRate,
+    buffered: ranges(v.buffered), seekable, muted: v.muted, volume: v.volume, rate: v.playbackRate,
     buffering_enabled: hls?.bufferingEnabled, loading_enabled: hls?.loadingEnabled, media_error: v.error?.code ?? null,
     engine: hls ? engines.get(hls) : "native", prefer_managed: hls?.config.preferManagedMediaSource,
     visible: getComputedStyle(v).visibility !== "hidden" && v.getClientRects().length > 0 };
@@ -187,22 +191,34 @@ export function usePlayerDiagnostics(videoRef: RefObject<HTMLVideoElement | null
     };
     const events = ["loadstart", "loadedmetadata", "loadeddata", "play", "pause", "playing", "waiting", "stalled", "seeking", "seeked", "ended", "error", "emptied", "abort", "ratechange", "volumechange", "canplay"];
     events.forEach(event => v.addEventListener(event, onEvent));
-    const stateChange = () => { if (playbackLogEnabled()) emit("player.snapshot"); else pending.current = null; };
-    const unsubscribe = subscribe(stateChange);
-    const heartbeat = setInterval(() => {
-      if (!playbackLogEnabled()) return;
+    /* 心跳只在「诊断日志开着」时存在：日志关着还每秒 tick 一次，是暂停/后台残留的
+       纯空转唤醒（60 次/分，上游 #601 记的同一件事）。开关一变就建/拆，不常驻。 */
+    const pulse = () => {
       const p = pending.current;
       if (p && performance.now() - p.start > 8000 && timeoutReported !== p.id) {
         timeoutReported = p.id;
         emit("seek.timeout", { seek: p.id, target: round(p.target), elapsed_ms: Math.round(performance.now() - p.start) });
       }
       if (performance.now() - lastHeartbeat >= 5000) { lastHeartbeat = performance.now(); emit("player.heartbeat"); }
-    }, 1000);
+    };
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
+    const syncHeartbeat = () => {
+      if (playbackLogEnabled()) {
+        if (!heartbeat) heartbeat = setInterval(pulse, 1000);
+      } else if (heartbeat) {
+        clearInterval(heartbeat);
+        heartbeat = undefined;
+      }
+    };
+    const stateChange = () => { syncHeartbeat(); if (playbackLogEnabled()) emit("player.snapshot"); else pending.current = null; };
+    const unsubscribe = subscribe(stateChange);
+    syncHeartbeat();
     emit("player.mount");
     return () => {
       emit("player.unmount");
       events.forEach(event => v.removeEventListener(event, onEvent));
-      clearInterval(heartbeat); unsubscribe();
+      if (heartbeat) clearInterval(heartbeat);
+      unsubscribe();
       if (frame != null) v.cancelVideoFrameCallback?.(frame);
     };
   }, []);

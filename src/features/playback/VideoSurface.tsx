@@ -12,6 +12,18 @@ import { usePlaybackActivity } from "./usePlaybackActivity";
 import { usePlaybackSignal } from "../../shared/model/playbackSignal";
 import { useProxyPlaybackRecovery } from "./useProxyPlaybackRecovery";
 import { createHlsRecovery, type HlsRecovery } from "./hlsRecovery";
+import { forgetHlsTaskLoops, syncHlsTaskLoops } from "./hlsTaskLoop";
+
+/**
+ * 片尾兜底判据（导出只为夹具单测，业务只有 onTimeUpdate 一个调用点）。
+ *
+ * 亚秒级伪时长会让「靠近片尾」在首帧就成立：WebKitGTK 在 metadata 到达前会把 duration
+ * 缓存成 0，某些源还会先报 0.5s 左右；`currentTime > d - 0.3` 于是从第一帧就为真 →
+ * 一开播即判「播完」，连跳好几集。上游 #583 的修法是要求真实时长 > 1s。
+ */
+export function nearEndReached(duration: number, currentTime: number): boolean {
+  return Number.isFinite(duration) && duration > 1 && currentTime > duration - 0.3;
+}
 
 export type VideoHandle = {
   el: () => HTMLVideoElement | null;
@@ -71,6 +83,10 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
   const hlsRef = useRef<Hls | null>(null);
   const recoveryRef = useRef<HlsRecovery | null>(null);
   const nearEndFiredRef = useRef(false);
+  /** 由下面挂载 hls 的那个 effect 填：让 activity / 可见性变化能重新校准 hls 内部 TaskLoop */
+  const syncTaskLoopsRef = useRef<() => void>(() => {});
+  /** 后台停加载是「我们停的」才由我们恢复，避免替 hls 决定它的加载状态 */
+  const hiddenStoppedRef = useRef(false);
   const reportedSizeRef = useRef({ key: "", w: 0, h: 0 });
   const measurementRef = useRef({ key: measurementKey, onSize });
   measurementRef.current = { key: measurementKey, onSize };
@@ -179,6 +195,9 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
 
     const source = playbackSource(src, Hls.isSupported());
     let disconnectNative: (() => void) | undefined;
+    /* hls TaskLoop 的监听器要在这里持有：清理函数在 if 分支之外 */
+    let detachTaskLoops: (() => void) | undefined;
+    let taskLoopOwner: (() => void) | null = null;
     trace("source.load", { engine: source.engine, auto_play: autoPlay, resource: mediaResource(src), host: mediaHost(src) });
 
     /* 换源时先把音量/倍速套回去：hls 重新 attach 后浏览器会把它们重置成默认值 */
@@ -233,11 +252,47 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
       observeHls(hls, trace);
       hls.loadSource(source.url);
       hls.attachMedia(video);
+      /* hls.js 的三个 TaskLoop（gap / stream / subtitle）默认一挂上就一直跑，
+         暂停、播完、切后台全都不停（实测 1,380 次/分）。这里按播放状态给它们定周期：
+         idle 全停，平稳期 gap 降 500ms，起播/seek 保持 100ms。见 hlsTaskLoop.ts。 */
+      const syncTaskLoops = () => {
+        if (hlsRef.current !== hls) return;
+        const el = videoRef.current;
+        const hidden = typeof document !== "undefined" && document.hidden;
+        /* 页面隐藏时连加载也停掉：只停循环不够 —— hls 会顺着 FRAG_LOADED 一节一节往下拖
+           （实测后台 60s 仍有 169 次/分 ABR 看门狗 + 持续拉分片）。回到前台再按当前位置续上。
+           暂停不在这里处理（暂停要留缓冲，交给第二批的 #549）。 */
+        if (hidden) {
+          if (hls.loadingEnabled && el) {
+            try { hls.stopLoad(); hiddenStoppedRef.current = true; trace("hls.hidden_stop_load", { t: Number(el.currentTime.toFixed(2)) }); } catch { /* ignore */ }
+          }
+        } else if (hiddenStoppedRef.current && el) {
+          hiddenStoppedRef.current = false;
+          try { hls.startLoad(el.currentTime > 0 ? el.currentTime : -1); trace("hls.hidden_resume_load", { t: Number(el.currentTime.toFixed(2)) }); } catch { /* ignore */ }
+        }
+        /* 停表/调速必须放在 startLoad/stopLoad **之后**：startLoad 会把 hls 自己的 100ms 循环
+           重新武装起来，先停后开等于没停（第一版就这么漏了 600 次/分）。 */
+        syncHlsTaskLoops(hls, { video: el, idle: !el || !activity.isActive() });
+      };
+      syncTaskLoopsRef.current = syncTaskLoops;
+      taskLoopOwner = syncTaskLoops;
+      const loopEvents = ["loadedmetadata", "loadeddata", "canplay", "canplaythrough", "play", "playing", "pause", "ended", "waiting", "seeking", "seeked", "progress", "emptied"];
+      const onLoopEvent = () => syncTaskLoops();
+      loopEvents.forEach(name => video.addEventListener(name, onLoopEvent));
+      const onVisibility = () => syncTaskLoops();
+      document.addEventListener("visibilitychange", onVisibility);
+      detachTaskLoops = () => {
+        loopEvents.forEach(name => video.removeEventListener(name, onLoopEvent));
+        document.removeEventListener("visibilitychange", onVisibility);
+        if (syncTaskLoopsRef.current === syncTaskLoops) syncTaskLoopsRef.current = () => {};
+      };
+      syncTaskLoops();
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
         if (activity.isActive()) hls.startLoad(resume?.time ?? -1);
         if (autoPlay && !resume) activity.play("manifest_autoplay", true);
+        syncTaskLoops();
       });
-      hls.on(Hls.Events.FRAG_BUFFERED, () => recovery.buffered());
+      hls.on(Hls.Events.FRAG_BUFFERED, () => { recovery.buffered(); syncTaskLoops(); });
       hls.on(Hls.Events.ERROR, (_e, data) => recovery.error(data));
     } else {
       disconnectNative = connectNativeMedia(video, source, {
@@ -255,6 +310,9 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
       video.removeEventListener("resize", onVideoResize);
       recoveryRef.current?.dispose(); recoveryRef.current = null;
       trace("source.cleanup", releasingCovered ? { suspended: true } : undefined);
+      detachTaskLoops?.();
+      if (taskLoopOwner && syncTaskLoopsRef.current === taskLoopOwner) syncTaskLoopsRef.current = () => {};
+      forgetHlsTaskLoops(hlsRef.current);
       if (hlsRef.current) { hlsRef.current.destroy(); hlsRef.current = null; }
       if (releasingCovered) {
         // Release Chromium/Android WebView MediaCodec & SurfaceTexture while covered by a stack page.
@@ -266,7 +324,11 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [src, proxyRecovery.revision, suspended]);
 
-  useLayoutEffect(() => { recoveryRef.current?.activityChanged(); }, [active]);
+  useLayoutEffect(() => {
+    recoveryRef.current?.activityChanged();
+    // 活跃/被压住切换后重新校准 hls 内部 TaskLoop（不活跃就该停表）
+    syncTaskLoopsRef.current();
+  }, [active]);
 
   // iOS 内联播放：部分 WKWebView 只认 HTML 属性
   useEffect(() => {
@@ -334,8 +396,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
         reportSize(v);
         onTime?.(v.currentTime);
         // iOS 有时不触发 ended：靠近片尾自己补一次，保证自动连播
-        const d = v.duration;
-        if (d && Number.isFinite(d) && v.currentTime > d - 0.3 && !nearEndFiredRef.current) {
+        if (!nearEndFiredRef.current && nearEndReached(v.duration, v.currentTime)) {
           nearEndFiredRef.current = true;
           onEnded?.();
         }

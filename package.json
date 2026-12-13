@@ -61,6 +61,7 @@
     "test:author-sort": "node scripts/test-author-sort.mjs",
     "test:comments-total": "node scripts/test-comments-total.mjs",
     "test:back-bridge": "node scripts/test-back-bridge.mjs",
+    "test:android-wry-patch": "node scripts/test-android-wry-patch.mjs",
     "tauri": "tauri",
     "app:dev": "tauri dev",
     "app:build": "tauri build",

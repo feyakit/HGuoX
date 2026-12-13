@@ -36,6 +36,10 @@ jobs:
       - name: Build frontend
         run: pnpm build
 
+      # Android 原生补丁链（wry 生成 Kotlin 的字符串改写）本机就能验：不需要 JDK/SDK。
+      - name: Test Android wry patch
+        run: node scripts/test-android-wry-patch.mjs
+
   rust:
     name: Rust compile check
     runs-on: ubuntu-24.04
