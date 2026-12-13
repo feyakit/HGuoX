@@ -190,6 +190,9 @@ function resetAnalysis(chain: Chain) {
 
 function tick(chain: Chain) {
   if (chain.disposed || !chain.enabled || chain.ctx.state !== "running" || chain.video.paused || chain.video.seeking) return;
+  /* readyState < 3：元数据/首片还没到，采样窗口里全是静音，算出来的 RMS 只会把增益
+     往 MAX_BOOST 推一下再拉回来（一次无意义的音量抖动）。上游 #601 的同一行早退。 */
+  if (chain.video.readyState < 3) return;
   if (chain.video.muted || chain.video.volume <= 0) return;
 
   const volumeDb = 20 * Math.log10(chain.video.volume);
