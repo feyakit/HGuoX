@@ -188,9 +188,49 @@ for (const [name, text, before] of [
   check("Gradle 任务：注册名是 patchWryWebViewClient", count(gradle, 'tasks.register("patchWryWebViewClient")') === 1);
   check("Gradle 任务：排在 rustBuild* 之后", gradle.includes('mustRunAfter(tasks.matching { it.name.startsWith("rustBuild") })'));
   check("Gradle 任务：路径在配置期取好（不留执行期 rootProject/layout 调用，config-cache 安全）", !/doLast \{[\s\S]*?(rootProject|layout\.projectDirectory)/.test(gradle.slice(gradle.indexOf("doLast {"))));
+  // 3.2.0 的安卓构建就死在这一行：`configureEach { it.dependsOn(...) }`。Gradle 8.14 的
+  // Kotlin DSL 里 configureEach 收的是**接收者 lambda**（Task.() -> Unit），`it` 根本不存在，
+  // 于是整份 build.gradle.kts 编译不过（Unresolved reference: it）。
+  // 脚本级编译只能靠真 Gradle，那一档由 CI 的安卓 job 兜；这里做两件能提前拦住的事：
+  //   ① 生成出来的 build.gradle.kts 必须**逐字节**等于「固件 + 注入块」——注入被写坏先红在这；
+  //   ② 花括号/圆括号配平，且每个 configureEach 的函数体里不许出现 `it.`（接收者 lambda 没有 it）。
+  const blockFile = join(repoRoot, "scripts", "android", "wry-patch-task.gradle.kts");
+  const blockText = read(blockFile).replace(/\r\n/g, "\n").replace(/^\uFEFF/, "").trim();
+  const fixtureGradle = read(join(fixtureRoot, "app.build.gradle.kts")).replace(/\r\n/g, "\n").replace(/^\uFEFF/, "");
+  const expectedGradle = `${fixtureGradle.trimEnd()}\n\n${blockText}\n`;
   check(
-    "Gradle 任务：被 compile*Kotlin 依赖（接收者 lambda 写法，不能出现 it.dependsOn）",
-    gradle.includes("configureEach {\n    dependsOn(hguoxPatchWryTask)") && !gradle.includes("it.dependsOn(hguoxPatchWryTask)")
+    "Gradle 注入：生成后的 build.gradle.kts 与「固件 + 注入块」逐字节相同",
+    gradle === expectedGradle,
+    gradle === expectedGradle ? "" : `实际 ${gradle.length} 字符 / 期望 ${expectedGradle.length} 字符`
+  );
+
+  const gradleBraces = balance(gradle, "{", "}");
+  check("Gradle 注入：文件花括号配平且没有提前闭合", gradleBraces.end === 0 && gradleBraces.min >= 0, `end=${gradleBraces.end} min=${gradleBraces.min}`);
+  check("Gradle 注入：文件圆括号配平", balance(gradle, "(", ")").end === 0);
+
+  const blockSpan = gradle.slice(gradle.indexOf("// >>> hguox-wry-native-patches"), gradle.indexOf("// <<< hguox-wry-native-patches"));
+  // 注释里会提到「别写 configureEach { it.… }」，所以先去掉注释再扫，否则会把自己吓红。
+  const blockCode = blockSpan
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .split("\n")
+    .map((line) => line.replace(/\/\/.*$/, ""))
+    .join("\n");
+  const bodies = [];
+  for (let at = blockCode.indexOf("configureEach"); at !== -1; at = blockCode.indexOf("configureEach", at + 1)) {
+    const open = blockCode.indexOf("{", at);
+    const close = blockCode.indexOf("}", open);
+    if (open === -1 || close === -1) break;
+    bodies.push(blockCode.slice(open + 1, close));
+  }
+  check("Gradle 任务：至少有一处 configureEach 函数体", bodies.length > 0, `找到 ${bodies.length} 处`);
+  check(
+    "Gradle 任务：configureEach 函数体里不出现 it.（接收者 lambda 没有 it，写了就编译不过）",
+    bodies.every((body) => !/^\s*it\./m.test(body)),
+    bodies.filter((body) => /^\s*it\./m.test(body)).join("\n---\n")
+  );
+  check(
+    "Gradle 任务：被 compile*Kotlin 依赖（函数体里直接 dependsOn 补丁任务）",
+    bodies.some((body) => /^\s*dependsOn\(hguoxPatchWryTask\)\s*$/m.test(body))
   );
   check("Gradle 任务：调用脚本时带 --require-files", gradle.includes('"--require-files"'));
   check("Gradle 任务：注入在 build.gradle.kts 末尾（apply(from) 之后）", gradle.indexOf("apply(from = \"tauri.build.gradle.kts\")") < gradle.indexOf("// >>> hguox-wry-native-patches"));
