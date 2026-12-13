@@ -1429,8 +1429,8 @@ pub async fn api_home(state: State<'_, Api>) -> Result<Value, String> {
         .unwrap_or_default();
 
     /* banner 的 image 是站内相对路径（/upload_01/...），实际文件在图片 CDN 上；
-       域名**不写死**：先看接口里有没有现成的图片域名，没有就按候选表探测一次并缓存
-       （上游 2026-12 把 CDN 从 pic.qnlycc.cn 换到 pic.adjykj.com，写死那版 hero 全空）。
+       域名**不写死、四级学习**：别的接口学到的绝对图片主机 → 首页 HTML 抽到的 → 内置候选
+       → 全失败回落第一候选（上游 2026-12 把 CDN 换到 pic.hfdqcn.cn，写死那两版 hero 全空）。
        详见 [`crate::image_cdn`]。 */
     let sample = banners
         .iter()

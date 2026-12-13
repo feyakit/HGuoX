@@ -1986,6 +1986,12 @@ async fn edge_inner(
         remember_first_shot_failed(&target);
     }
     log_net_req(&target, method, path, via, elapsed_ms as u128, &result);
+    /* 图片 CDN 域名学习（3.2.0）：/api/home 只给相对路径，域名要从**别的**接口的绝对图片
+       地址里学（`/api/videos` 的 cover、`/api/videos/{id}` 的 cover）。所有 API JSON 都在
+       这里收口，所以顺手喂一次：学到就落盘，hero 不用再靠写死的域名。 */
+    if let Ok(value) = &result {
+        crate::image_cdn::observe(value);
+    }
     result
 }
 
