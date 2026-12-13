@@ -188,7 +188,10 @@ for (const [name, text, before] of [
   check("Gradle 任务：注册名是 patchWryWebViewClient", count(gradle, 'tasks.register("patchWryWebViewClient")') === 1);
   check("Gradle 任务：排在 rustBuild* 之后", gradle.includes('mustRunAfter(tasks.matching { it.name.startsWith("rustBuild") })'));
   check("Gradle 任务：路径在配置期取好（不留执行期 rootProject/layout 调用，config-cache 安全）", !/doLast \{[\s\S]*?(rootProject|layout\.projectDirectory)/.test(gradle.slice(gradle.indexOf("doLast {"))));
-  check("Gradle 任务：被 compile*Kotlin 依赖", gradle.includes("it.dependsOn(hguoxPatchWryTask)"));
+  check(
+    "Gradle 任务：被 compile*Kotlin 依赖（接收者 lambda 写法，不能出现 it.dependsOn）",
+    gradle.includes("configureEach {\n    dependsOn(hguoxPatchWryTask)") && !gradle.includes("it.dependsOn(hguoxPatchWryTask)")
+  );
   check("Gradle 任务：调用脚本时带 --require-files", gradle.includes('"--require-files"'));
   check("Gradle 任务：注入在 build.gradle.kts 末尾（apply(from) 之后）", gradle.indexOf("apply(from = \"tauri.build.gradle.kts\")") < gradle.indexOf("// >>> hguox-wry-native-patches"));
 

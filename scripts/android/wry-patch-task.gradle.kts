@@ -46,7 +46,10 @@ val hguoxPatchWryTask = tasks.register("patchWryWebViewClient") {
         }
     }
 }
+// 注意：`configureEach` 在 Gradle 8.14 的 Kotlin DSL 里收的是**接收者 lambda**（Task.() -> Unit），
+// 不是 SAM Action——写成 `configureEach { it.dependsOn(...) }` 会 Unresolved reference: it，
+// 整份 build.gradle.kts 编译不过（3.2.0 的安卓构建就死在这一点上）。
 tasks.matching { it.name.startsWith("compile") && it.name.endsWith("Kotlin") }.configureEach {
-    it.dependsOn(hguoxPatchWryTask)
+    dependsOn(hguoxPatchWryTask)
 }
 // <<< hguox-wry-native-patches
