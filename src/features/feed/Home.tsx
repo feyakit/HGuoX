@@ -194,8 +194,9 @@ export default function Home({ active }: { active: boolean; bottomInset?: number
   const firstScreenDone = useRef<FeedTab | "">("");
   /* 骨架 → 真实内容的时间点（3.0.20 取证：一行 `[net] first content ms=…` 进 logcat） */
   const firstContentAt = useRef(0);
-  /* hero 文字补全只跑一次（阶段二） */
+  /* hero 文字补全只跑一次（阶段二）；同一批无标题 id 不反复重打 */
   const detailsAt = useRef(0);
+  const lastDetailKey = useRef("");
   const aliveRef = useRef(true);
   /* 3.0.22 错误页后台自救：`load` 里只能「触发」，真正的链条在它下面定义（要复用 load） */
   const rescueRef = useRef<(tabKey: FeedTab) => void>(() => {});
@@ -404,6 +405,7 @@ export default function Home({ active }: { active: boolean; bottomInset?: number
   /* 官网首页 banners（C 节）：和货架同一档 30s，force 由下拉刷新传入。
      失败就保持空数组 —— hero 会自动回落到原来的口碑榜规则，不额外弹错。 */
   const loadBanners = useCallback(async (force: boolean) => {
+    if (force) { detailsAt.current = 0; lastDetailKey.current = ""; }
     try {
       const res = await api.home(force);
       const rows = (res?.banners ?? []).filter(b => b && b.video_id > 0 && !!b.image_url);
@@ -454,7 +456,7 @@ export default function Home({ active }: { active: boolean; bottomInset?: number
      清空会让 hero 先掉回口碑榜、再重发一遍 api_home + 8 条详情（真机日志里的「详情各 2 条」），
      新线路的 banners 回来后也是原地覆盖，不需要中间那一下空窗。 */
   useEffect(() => {
-    shelvesAt.current = 0; topicsAt.current = 0; bannersAt.current = 0; detailsAt.current = 0;
+    shelvesAt.current = 0; topicsAt.current = 0; bannersAt.current = 0; detailsAt.current = 0; lastDetailKey.current = "";
     shelfSeq.current++; topicSeq.current++;
   }, [lineEpoch]);
 
@@ -482,6 +484,8 @@ export default function Home({ active }: { active: boolean; bottomInset?: number
     if (!active || tab !== "all" || !banners.length) return;
     const missing = banners.filter(b => !(b.title || "").trim()).map(b => b.video_id).slice(0, 10);
     if (!missing.length) return;
+    const detailKey = `${lineEpoch}:${missing.join(",")}`;
+    if (lastDetailKey.current === detailKey) return;
     if (detailsAt.current && Date.now() - detailsAt.current < FRESH_GAP_MS) return;
     detailsAt.current = Date.now();
     let alive = true;
@@ -493,7 +497,7 @@ export default function Home({ active }: { active: boolean; bottomInset?: number
         if (rows.length) mergeBannerText(rows);
         const filled = rows.filter(row => ((row.title || "") as string).trim()).length;
         logLine(`[home] hero text filled n=${filled}/${missing.length}`);
-        if (filled === 0) detailsAt.current = 0;
+        if (filled === 0) lastDetailKey.current = detailKey;
         if (filled < missing.length) {
           logLine(`[home] hero text partial missing=${missing.filter(id => !rows.some(row => row.video_id === id && ((row.title || "") as string).trim())).join(",")}`);
         }
@@ -502,6 +506,7 @@ export default function Home({ active }: { active: boolean; bottomInset?: number
         /* 放掉 30s 闸门：下一次 banners 变化（下拉刷新）时允许立刻重试一次，
            但因为这里不改任何 state，不会自己触发循环。 */
         detailsAt.current = 0;
+        lastDetailKey.current = "";
         if (alive) logLine(`[home] hero text fill failed: ${(e as Error)?.message ?? String(e)} — 用 kicker/占位兜底`);
       });
     return () => { alive = false; };
@@ -1074,7 +1079,7 @@ export default function Home({ active }: { active: boolean; bottomInset?: number
                       /* hero 卡固定 16:9、宽度 = 视口 − 两侧 --space-page(14px)：
                          把输出像素交给本地代理先缩，别让 1080 宽原图进解码器。 */
                       const vw = typeof window !== "undefined" ? window.innerWidth : 390;
-                      const heroCssW = Math.max(200, Math.round(vw - (vw > 640 ? 220 : 28)));
+                      const heroCssW = Math.max(200, Math.round(vw - (!isMobile && vw >= 900 ? 264 : 28)));
                       const heroRatio = vw >= 720 ? 0.42 : 0.5625;
                       const dpr = Math.min(2, window.devicePixelRatio || 1);
                       return (
