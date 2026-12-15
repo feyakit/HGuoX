@@ -453,8 +453,11 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
           try { hls.startLoad(el.currentTime > 0 ? el.currentTime : -1); trace("hls.hidden_resume_load", { t: Number(el.currentTime.toFixed(2)) }); } catch { /* ignore */ }
         }
         /* 停表/调速必须放在 startLoad/stopLoad **之后**：startLoad 会把 hls 自己的 100ms 循环
-           重新武装起来，先停后开等于没停（第一版就这么漏了 600 次/分）。 */
-        syncHlsTaskLoops(hls, { video: el, idle: !el || !activity.isActive() });
+           重新武装起来，先停后开等于没停（第一版就这么漏了 600 次/分）。
+           起播阶段（想播且 readyState < 3）带 starting=true，避免 video.play() 异步未落地时把首片加载掐停。 */
+        const activeNow = activity.isActive();
+        const starting = activeNow && activity.isPlayWanted() && !!el && !el.ended && el.readyState < 3;
+        syncHlsTaskLoops(hls, { video: el, idle: !el || !activeNow, starting });
       };
       syncTaskLoopsRef.current = syncTaskLoops;
       taskLoopOwner = syncTaskLoops;
