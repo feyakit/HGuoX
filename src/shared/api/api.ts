@@ -525,7 +525,7 @@ export const api = {
   lineCancel: () => call<void>("line_cancel"),
   lineMirrors: () => call<LineMirrors>("line_mirrors"),
   lineProbe: (urls: string[]) => call<LineProbe[]>("line_probe", { urls }),
-  lineAuto: () => call<LineAuto>("line_auto"),
+  lineAuto: (allowOverrideManual = true) => call<LineAuto>("line_auto", { allowOverrideManual }),
   /* 当前是镜像时敲一次主站，通了就切回（不清会话） */
   lineTryMain: () => call<LineTryMain>("line_try_main"),
   /* 线路体检：探一次 /api/videos，和自动选线同一判据 */
@@ -536,6 +536,7 @@ export const api = {
     const result = await invoke<{ cleared: number; base: string; switched: boolean; previous: string;
       pick?: { reason?: string; forced_reprobe?: boolean } }>("reset_line_denies");
     clearApiReadCache();
+    window.dispatchEvent(new CustomEvent("hg:line-reset-denies", { detail: { base: result?.base ?? "" } }));
     if (result?.switched || (result?.base && (result?.cleared ?? 0) > 0)) {
       window.dispatchEvent(new Event("hg:line-changed"));
     }

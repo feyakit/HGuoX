@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api, hostOf, isMobile, type LineApply, type LineItem, type LineProbe, type LineState } from "../../shared/api/api";
 import { tracePlayback } from "../../shared/diagnostics/playbackDiagnostics";
 import { pauseAutoPick } from "../../shared/network/autoLine";
-import { setPreferredLine } from "../../shared/network/linePreference";
+import { normalizeBase, setPreferredLine } from "../../shared/network/linePreference";
 import { useStore } from "../../shared/model/store";
 import { Modal, Sheet } from "../../shared/ui/ui";
 import { ICheck, IClose, IRefresh, ISettings } from "../../shared/ui/icons";
@@ -161,8 +161,9 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
     }
   };
 
+  const isSameLine = (a?: string, b?: string) => !!a && !!b && normalizeBase(a) === normalizeBase(b);
   const pick = (url: string) => {
-    if (state?.base === url) return;
+    if (isSameLine(state?.base, url)) return;
     void applyLine(url, async () => ({ base: await api.lineSet(url), custom: false }));
   };
   const saveCustom = () => {
@@ -178,7 +179,7 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
   };
 
   const fixed = state?.fixed || [];
-  const mirrorItems = [...(mirrors || [])].sort((a, b) => Number(b.url === state?.base) - Number(a.url === state?.base));
+  const mirrorItems = [...(mirrors || [])].sort((a, b) => Number(isSameLine(b.url, state?.base)) - Number(isSameLine(a.url, state?.base)));
   const busyAll = !!probing || !!switching || !ready;
   const close = () => { if (!applying.current) onClose(); };
 
@@ -226,7 +227,7 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
         />
         <Surface className="rounded-(--r-md) bg-s2 divide-y divide-s3 overflow-hidden">
           {fixed.map((it) => (
-            <Row key={it.url} item={it} current={state?.base === it.url} probe={probes[it.url]}
+            <Row key={it.url} item={it} current={isSameLine(state?.base, it.url)} probe={probes[it.url]}
               busy={probing === it.url} disabled={busyAll} onPick={pick} onProbe={(u) => probe([{ url: u }], u)} />
           ))}
           {!fixed.length && <div className="px-3.5 py-3 text-[12px] text-mut">读取中…</div>}
@@ -262,7 +263,7 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
             <div className="px-3.5 py-3 text-[12px] text-mut">地址发布页里没有可用的镜像地址</div>
           )}
           {!loadingMirrors && mirrorItems.map((it) => (
-            <Row key={it.url} item={it} current={state?.base === it.url} probe={probes[it.url]}
+            <Row key={it.url} item={it} current={isSameLine(state?.base, it.url)} probe={probes[it.url]}
               busy={probing === it.url} disabled={busyAll} onPick={pick} onProbe={(u) => probe([{ url: u }], u)} />
           ))}
         </Surface>
