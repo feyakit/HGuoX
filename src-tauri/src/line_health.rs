@@ -525,13 +525,18 @@ pub fn denied_origins() -> Vec<String> {
 /// 这个 origin 有没有成功过（本次进程 / 磁盘上的 last_good）。
 /// 冷启动把首枪预算压到 1.5s 时，**只压没成功过的**（成功过的不降超时）。
 pub fn ever_succeeded(origin: &str) -> bool {
+    succeeded_in_session(origin) || crate::net::normalize_base(origin)
+        .is_some_and(|o| last_good().as_deref().is_some_and(|last| last == o))
+}
+
+/// 本次进程内已经真的成功过的 origin（不含磁盘上的旧 last_good）。
+pub fn succeeded_in_session(origin: &str) -> bool {
     let Some(origin) = crate::net::normalize_base(origin) else { return false };
-    let session = SUCCEEDED
+    SUCCEEDED
         .read()
         .ok()
         .and_then(|set| set.as_ref().map(|set| set.contains(&origin)))
-        .unwrap_or(false);
-    session || last_good().as_deref().is_some_and(|last| last == origin)
+        .unwrap_or(false)
 }
 
 /// 「经过完整协议」或「快失败」的失败：TCP 已接通但 TLS 握手被断、或连接被立刻拒绝。
@@ -1115,6 +1120,26 @@ mod tests {
         write(now - 25 * 3600);
         assert!(!last_good_info().expect("25 小时前").fresh(), "超过 24 小时降级为普通候选");
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn succeeded_in_session_distinguishes_live_success_from_disk_last_good() {
+        let _guard = disk_guard();
+        let dir = temp_dir("session-ok");
+        bind(&dir);
+        let disk_only = "https://disk-only.example.cc";
+        let live_ok = "https://live-ok.example.cc";
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        std::fs::write(
+            dir.join(HEALTH_FILE),
+            json!({ "last_good": disk_only, "saved_at": now }).to_string(),
+        )
+        .unwrap();
+        assert!(ever_succeeded(disk_only));
+        assert!(!succeeded_in_session(disk_only), "仅磁盘记录不算本进程已验证成功");
+        note_success(live_ok);
+        assert!(succeeded_in_session(live_ok), "本进程刚成功过必须返回 true");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -147,6 +147,11 @@ fn begin_line_selection() -> Result<u64, String> {
     Ok(*generation)
 }
 
+fn current_line_selection() -> Result<u64, String> {
+    let generation = LINE_SELECTION.lock().map_err(|_| "线路选择锁失败")?;
+    Ok(*generation)
+}
+
 #[tauri::command]
 pub async fn line_cancel() -> Result<(), String> {
     begin_line_selection().map(|_| ())
@@ -285,7 +290,7 @@ pub async fn line_auto(
     state: State<'_, Api>,
     allow_override_manual: Option<bool>,
 ) -> Result<Value, String> {
-    let selection = begin_line_selection()?;
+    let selection = current_line_selection()?;
     let pick = crate::lines::auto_pick().await;
     let allow_override = allow_override_manual.unwrap_or(true) && !crate::net::is_custom_line();
     let (previous, switched, cancelled) = apply_pick(&state, &pick, selection, allow_override)?;
@@ -300,7 +305,8 @@ pub async fn line_auto(
 
 /// 把一次选线结果落到当前线路上（`line_auto` / `reset_line_denies` 共用）。
 ///
-/// 规则：`all-down` 不动线路；选择过程中被新的选择打断（generation 变了）就不应用；
+/// 规则：`all-down` 不动线路（也不推进 generation，免得把并发的 `line_failover` 胜出者误杀）；
+/// 选择过程中被用户手动操作或其它已完成切线打断（generation 变了）就不应用；
 /// 换到「不可信 origin」时清会话、绝不搬凭据；当 `allow_override_manual` 为 false
 /// 且当前是用户手动偏好线路时，仅返回探测结果由前端 `decideLine` 决定，不先切走再扳回。
 fn apply_pick(
@@ -315,7 +321,7 @@ fn apply_pick(
         .unwrap_or_default()
         .to_string();
     let mut switched = false;
-    let generation = LINE_SELECTION.lock().map_err(|_| "线路选择锁失败")?;
+    let mut generation = LINE_SELECTION.lock().map_err(|_| "线路选择锁失败")?;
     let previous = base();
     let manual_protected = !allow_override_manual && crate::net::is_manual_line();
     if *generation == selection
@@ -329,6 +335,7 @@ fn apply_pick(
             state.session.clear();
         }
         if switched {
+            *generation = generation.wrapping_add(1);
             /* 冷启动换线也要能取证：reason 直接给后端这一轮的选择原因
                （last-good-first / last-good-keep / main-ok / mirror-ok / seed-ok …） */
             crate::netlog::switched(
@@ -337,7 +344,7 @@ fn apply_pick(
             );
         }
     }
-    let cancelled = *generation != selection;
+    let cancelled = *generation != selection && !switched;
     Ok((previous, switched, cancelled))
 }
 
@@ -378,10 +385,10 @@ pub async fn reset_line_denies(state: State<'_, Api>) -> Result<Value, String> {
 /// 这个只问一句「主站现在通不通」，代价一个请求，可以频繁调用。
 #[tauri::command]
 pub async fn line_try_main(state: State<'_, Api>) -> Result<Value, String> {
-    let selection = begin_line_selection()?;
+    let selection = current_line_selection()?;
     let probe = crate::lines::try_main().await;
     let mut switched = false;
-    let generation = LINE_SELECTION.lock().map_err(|_| "线路选择锁失败")?;
+    let mut generation = LINE_SELECTION.lock().map_err(|_| "线路选择锁失败")?;
     let previous = base();
     if *generation == selection && probe.get("ok").and_then(Value::as_bool).unwrap_or(false) {
         let chosen = probe.get("base").and_then(Value::as_str).unwrap_or_default();
@@ -393,6 +400,7 @@ pub async fn line_try_main(state: State<'_, Api>) -> Result<Value, String> {
                 state.session.clear();
             }
             if switched {
+                *generation = generation.wrapping_add(1);
                 crate::netlog::switched(&host_of(&next), "try-main-ok");
             }
         }
@@ -402,7 +410,7 @@ pub async fn line_try_main(state: State<'_, Api>) -> Result<Value, String> {
         "base": crate::net::base(),
         "switched": switched,
         "probe": probe,
-        "cancelled": *generation != selection,
+        "cancelled": *generation != selection && !switched,
     }))
 }
 
@@ -438,7 +446,7 @@ pub async fn line_failover_next(
 }
 
 async fn do_failover(state: &State<'_, Api>, reason: &str, exclude: &[String]) -> Result<Value, String> {
-    let selection = begin_line_selection()?;
+    let selection = current_line_selection()?;
     let previous = base();
     if crate::net::is_custom_line() {
         crate::playback_log::record("line.failover", json!({ "reason": "manual-keep", "manual": true }));
@@ -453,7 +461,7 @@ async fn do_failover(state: &State<'_, Api>, reason: &str, exclude: &[String]) -
     let pick = crate::lines::failover_excluding(exclude).await;
     let chosen = pick.get("base").and_then(Value::as_str).unwrap_or_default().to_string();
     let mut switched = false;
-    let generation = LINE_SELECTION.lock().map_err(|_| "线路选择锁失败")?;
+    let mut generation = LINE_SELECTION.lock().map_err(|_| "线路选择锁失败")?;
     if *generation == selection && !chosen.is_empty() {
         let next = crate::net::set_base(&chosen)?;
         crate::net::refresh_client();
@@ -462,6 +470,7 @@ async fn do_failover(state: &State<'_, Api>, reason: &str, exclude: &[String]) -
             state.session.clear();
         }
         if switched {
+            *generation = generation.wrapping_add(1);
             /* `[net] switch line=<host> reason=tls`：真机上这一行就是「为什么换了线」 */
             crate::netlog::switched(&host_of(&next), reason);
         }
@@ -470,7 +479,7 @@ async fn do_failover(state: &State<'_, Api>, reason: &str, exclude: &[String]) -
         "previous": previous,
         "base": base(),
         "switched": switched,
-        "cancelled": *generation != selection,
+        "cancelled": *generation != selection && !switched,
         "reason": pick.get("reason").cloned().unwrap_or(Value::Null),
         "ms": pick.get("ms").cloned().unwrap_or(Value::Null),
         "pick": pick,

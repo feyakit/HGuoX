@@ -240,6 +240,7 @@ export const takeFailoverNotice = (): string => {
   return host;
 };
 export type FailoverOutcome = { switched: boolean; reason: string };
+export const isFailoverInFlight = (): boolean => failoverFlight !== null;
 export function failoverOnce(): Promise<FailoverOutcome> {
   if (!failoverFlight) {
     failoverFlight = invoke<{ switched?: boolean; base?: string; reason?: string }>("line_failover")

@@ -1846,6 +1846,23 @@ async fn auto_pick_full(
     if let Err(error) = listing {
         result["mirror_error"] = json!(error);
     }
+    /* 并发兜底：如果本轮探活期间，另一路（如 failover 或业务请求）已经探通并写下了
+       本进程可信的 last_good，直接采纳它，不要再返回 all-down 让首屏继续空等。 */
+    if result["reason"] == "all-down" {
+        if let Some(last) = crate::line_health::last_good_info().filter(|last| last.fresh()) {
+            if !is_fixed(&last.origin)
+                && !crate::line_health::blacklisted(&last.origin)
+                && !crate::line_health::blocked(&last.origin)
+                && crate::line_health::succeeded_in_session(&last.origin)
+            {
+                remember_verified(&last.origin);
+                result = json!({
+                    "base": last.origin, "tier": "last-good", "ms": 0,
+                    "reason": "last-good-session", "candidates": result["candidates"],
+                });
+            }
+        }
+    }
     let reason = result
         .get("reason")
         .and_then(Value::as_str)
@@ -1922,14 +1939,24 @@ pub async fn failover_excluding(excludes: &[String]) -> Value {
 
     /* 3.0.20：24h 内成功过的线路先单独敲一次（2.5 秒）。被墙网络里换线最理想的结果
        就是「回到上次那条通的」，而它通常一次握手就有答复；打不通再并发探一批，
-       免得一条死线路先把首屏的 7 秒预算吃掉。 */
+       免得一条死线路先把首屏的 7 秒预算吃掉。
+       如果这条线路在**本进程内**已经刚刚探通/请求成功过且不在排除列表，直接采纳（0 探活），
+       避免被已耗光的进程级探活预算卡死。 */
     if let Some(last) = crate::line_health::last_good_info().filter(|last| last.fresh()) {
         if !excluded.contains(&last.origin)
             && !is_fixed(&last.origin)
             && !crate::line_health::blacklisted(&last.origin)
             && !crate::line_health::blocked(&last.origin)
         {
-            let hit = probe_hit_with("last-good", &last.origin, LAST_GOOD_PROBE, &gate).await;
+            if crate::line_health::succeeded_in_session(&last.origin) {
+                remember_verified(&last.origin);
+                return json!({
+                    "base": last.origin, "tier": "failover", "ms": 0,
+                    "reason": "failover-last-good", "candidates": hits.iter().map(Hit::json).collect::<Vec<_>>(),
+                });
+            }
+            let last_gate = if gate.left_of() == 0 { ProbeGate::new(1) } else { gate.clone() };
+            let hit = probe_hit_with("last-good", &last.origin, LAST_GOOD_PROBE, &last_gate).await;
             if hit.ok {
                 hits.push(hit);
                 crate::line_health::record_probe(hits.iter().map(Hit::json).collect());
@@ -1972,7 +1999,8 @@ pub async fn failover_excluding(excludes: &[String]) -> Value {
         .take(FAILOVER_MAX)
         .collect();
 
-    let (winner, raced) = race_candidates(candidates.clone(), FAILOVER_PROBE, &gate).await;
+    let race_gate = if gate.left_of() == 0 { ProbeGate::new(4) } else { gate.clone() };
+    let (winner, raced) = race_candidates(candidates.clone(), FAILOVER_PROBE, &race_gate).await;
     hits.extend(raced);
     if let Some(hit) = winner {
         crate::line_health::record_probe(hits.iter().map(Hit::json).collect());
@@ -2021,7 +2049,8 @@ pub async fn failover_excluding(excludes: &[String]) -> Value {
             .into_iter()
             .take(FAILOVER_MAX)
             .collect();
-        let (winner, more) = race_candidates(fresh.clone(), FAILOVER_PROBE, &gate).await;
+        let fresh_gate = if gate.left_of() == 0 { ProbeGate::new(4) } else { gate.clone() };
+        let (winner, more) = race_candidates(fresh.clone(), FAILOVER_PROBE, &fresh_gate).await;
         hits.extend(more);
         if let Some(hit) = winner {
             crate::line_health::record_probe(hits.iter().map(Hit::json).collect());
@@ -2796,6 +2825,33 @@ var emails = ['huangguoaiai@gmail.com'];
         // 落盘缓存可以「切过去」，但绝不进登录凭据信任集合。
         assert!(is_cached_mirror("https://cached.example"));
         assert!(!is_trusted_mirror("https://cached.example"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 本进程已经成功过的 last_good，即使进程探活预算已耗尽，failover_excluding 也应立即采纳。
+    #[tokio::test]
+    async fn failover_adopts_session_last_good_even_when_probe_budget_exhausted() {
+        let _guard = crate::line_health::test_state_lock();
+        let dir = std::env::temp_dir().join(format!("hguox-failover-session-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        bind(&dir);
+        crate::line_health::bind(&dir);
+        clear_verified();
+        reset_process_probe_budget();
+        let gate = ProbeGate::process();
+        for _ in 0..PROBE_BUDGET {
+            assert!(gate.slot(false, None).await.is_some());
+        }
+        assert_eq!(gate.left(), 0);
+
+        let good = "https://thu.session-good.example";
+        crate::line_health::note_success(good);
+        let picked = failover_excluding(&["thu.dead.example".to_string()]).await;
+        assert_eq!(picked["base"], good);
+        assert_eq!(picked["reason"], "failover-last-good");
+
+        clear_verified();
+        reset_process_probe_budget();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -4,7 +4,7 @@
  * 手动选线 = 「本次优先」，不再永久关闭自动选线：偏好存在 hguox_line_preferred，
  * 自动选线只在偏好线路连续失败后才让位，恢复后自己回切且不提示。
  * 判定逻辑在 linePolicy.ts（纯函数），这里只负责取数、落库和派事件。 */
-import { api, hostOf, logLine, setNetObserver } from "../api/api";
+import { api, hostOf, isFailoverInFlight, logLine, setNetObserver } from "../api/api";
 import { tracePlayback } from "../diagnostics/playbackDiagnostics";
 import { isPlaybackActive } from "../model/playbackSignal";
 import { readStorage, STORAGE_KEYS } from "../storage/storage";
@@ -284,6 +284,7 @@ function attach() {
     if (result.ok) { failStreak = 0; return; }
     if (!result.networkish || ++failStreak < 2) return;
     failStreak = 0;
+    if (isFailoverInFlight()) return;
     void check("api-fail");
   });
   window.addEventListener("online", () => { step = 0; void pickLine("online"); });
