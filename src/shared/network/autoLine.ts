@@ -98,7 +98,9 @@ export async function pickLine(reason: string, force = false, preferredDown = fa
   try {
     await cancellation;
     if (!autoLineEnabled()) return;
-    const result = await api.lineAuto();
+    const preferred = readPreferredLine();
+    const allowOverride = preferredDown || !preferred || Date.now() < preferAvoidUntil;
+    const result = await api.lineAuto(allowOverride);
     if (result.cancelled || !autoLineEnabled()) return;
     /* 线路面板要用这批探活结果显示延迟（不额外发请求；没探过的显示「未测」） */
     recordProbes(result.pick.candidates);
@@ -139,23 +141,23 @@ export async function pickLine(reason: string, force = false, preferredDown = fa
     /* 这一轮探活有 ok（走到这里说明 reason 不是 all-down）→ 连续计数清零 */
     allDownStreak = 0;
     /* 偏好优先：后端选出的未必是用户想要的（见 docs/线路策略.md） */
-    const preferred = readPreferredLine();
+    const backendPick = result.pick.base || result.base;
     const plan = decideLine({
       current: result.previous,
-      backendPick: result.base,
+      backendPick,
       preferred,
       candidates: result.pick.candidates,
-      preferredFailing: preferredDown || (!!preferred && Date.now() < preferAvoidUntil && !sameBase(result.base, preferred)),
+      preferredFailing: preferredDown || (!!preferred && Date.now() < preferAvoidUntil && !sameBase(backendPick, preferred)),
     });
     let base = result.base;
-    if (plan.target && plan.target !== result.base) {
-      /* 偏好线路（用户手动选的）用 line_set 落成「手动线路」——它以后不许被自动换掉；
+    if (plan.target && !sameBase(plan.target, base)) {
+      /* 偏好线路（用户手动选的）用 line_set 落成「手动线路」；
          让位给别的线路时用 line_set_auto，否则一次让位就把自动选线永久锁死在临时线路上了。 */
       const keepingPreferred = !!preferred && sameBase(plan.target, preferred);
       base = keepingPreferred ? await api.lineSet(plan.target) : await api.lineSetAuto(plan.target);
       logLine(`[line] auto(${reason}) prefer ${hostOf(base)} over ${hostOf(result.base)}`);
     }
-    const switched = plan.changed || base !== result.previous;
+    const switched = !sameBase(base, result.previous);
     if (preferred && !sameBase(base, preferred)) {
       /* 已经让位：进入避让窗口，别立刻又切回去抖 */
       if (!preferAvoidUntil) preferAvoidUntil = Date.now() + PREFER_RETRY_MS;
@@ -169,7 +171,7 @@ export async function pickLine(reason: string, force = false, preferredDown = fa
       reason, line: hostOf(base), tier: result.pick.tier, ms: result.pick.ms, switched,
       preferred: preferred ? hostOf(preferred) : null, notify: plan.notify, candidates,
     });
-    if (switched || result.switched) {
+    if (switched) {
       window.dispatchEvent(new CustomEvent("hg:line", {
         detail: { region: result.pick.tier === "main" ? "intl" : "cn", host: hostOf(base), ms: result.pick.ms },
       }));
@@ -286,6 +288,25 @@ function attach() {
   });
   window.addEventListener("online", () => { step = 0; void pickLine("online"); });
   window.addEventListener("offline", () => schedule(30_000));
+  window.addEventListener("hg:line-failover", (event) => {
+    const base = (event as CustomEvent<{ base?: string }>).detail?.base || "";
+    if (!base) return;
+    currentBase = base;
+    const preferred = readPreferredLine();
+    if (preferred && !sameBase(base, preferred)) {
+      preferAvoidUntil = Date.now() + PREFER_RETRY_MS;
+    }
+  });
+  window.addEventListener("hg:line-reset-denies", (event) => {
+    const base = (event as CustomEvent<{ base?: string }>).detail?.base || "";
+    if (base) currentBase = base;
+    preferAvoidUntil = 0;
+    failStreak = 0;
+    downStreak = 0;
+    allDownStreak = 0;
+    step = 0;
+    lastPickAt = null;
+  });
   window.addEventListener("hg:proxy-changed", () => {
     // Backend invalidates outstanding selections on save. Keep the selected
     // line and let a fresh health check evaluate the new route after settling.

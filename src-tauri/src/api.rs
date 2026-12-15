@@ -281,11 +281,15 @@ pub async fn line_probe(urls: Vec<String>) -> Result<Value, String> {
 /// 新旧两端都可信（固定线路 / 本进程发布页确认的镜像）时保留会话并搬 origin；
 /// 旧 origin 不可信（如自定义线路）则清空，绝不把 token 带给新站点。
 #[tauri::command]
-pub async fn line_auto(state: State<'_, Api>) -> Result<Value, String> {
+pub async fn line_auto(
+    state: State<'_, Api>,
+    allow_override_manual: Option<bool>,
+) -> Result<Value, String> {
     let selection = begin_line_selection()?;
     crate::net::refresh_client();
     let pick = crate::lines::auto_pick().await;
-    let (previous, switched, cancelled) = apply_pick(&state, &pick, selection)?;
+    let allow_override = allow_override_manual.unwrap_or(true) && !crate::net::is_custom_line();
+    let (previous, switched, cancelled) = apply_pick(&state, &pick, selection, allow_override)?;
     Ok(json!({
         "previous": previous,
         "base": crate::net::base(),
@@ -297,9 +301,15 @@ pub async fn line_auto(state: State<'_, Api>) -> Result<Value, String> {
 
 /// 把一次选线结果落到当前线路上（`line_auto` / `reset_line_denies` 共用）。
 ///
-/// 规则（与 3.0.14 起一致，不许改）：`all-down` 不动线路；选择过程中被新的选择打断
-/// （generation 变了）就不应用；换到「不可信 origin」时清会话、绝不搬凭据。
-fn apply_pick(state: &State<'_, Api>, pick: &Value, selection: u64) -> Result<(String, bool, bool), String> {
+/// 规则：`all-down` 不动线路；选择过程中被新的选择打断（generation 变了）就不应用；
+/// 换到「不可信 origin」时清会话、绝不搬凭据；当 `allow_override_manual` 为 false
+/// 且当前是用户手动偏好线路时，仅返回探测结果由前端 `decideLine` 决定，不先切走再扳回。
+fn apply_pick(
+    state: &State<'_, Api>,
+    pick: &Value,
+    selection: u64,
+    allow_override_manual: bool,
+) -> Result<(String, bool, bool), String> {
     let chosen = pick
         .get("base")
         .and_then(Value::as_str)
@@ -308,7 +318,9 @@ fn apply_pick(state: &State<'_, Api>, pick: &Value, selection: u64) -> Result<(S
     let mut switched = false;
     let generation = LINE_SELECTION.lock().map_err(|_| "线路选择锁失败")?;
     let previous = base();
+    let manual_protected = !allow_override_manual && crate::net::is_manual_line();
     if *generation == selection
+        && !manual_protected
         && pick.get("reason").and_then(Value::as_str) != Some("all-down")
         && !chosen.is_empty() && chosen != previous {
         let next = crate::net::set_base(&chosen)?;
@@ -343,7 +355,8 @@ pub async fn reset_line_denies(state: State<'_, Api>) -> Result<Value, String> {
     let selection = begin_line_selection()?;
     crate::net::refresh_client();
     let pick = crate::lines::auto_pick().await;
-    let (previous, switched, cancelled) = apply_pick(&state, &pick, selection)?;
+    let allow_override = !crate::net::is_custom_line();
+    let (previous, switched, cancelled) = apply_pick(&state, &pick, selection, allow_override)?;
     crate::playback_log::record("net.reset_denies", json!({
         "cleared": cleared,
         "base": crate::net::base(),
@@ -399,8 +412,8 @@ pub async fn line_try_main(state: State<'_, Api>) -> Result<Value, String> {
 /// 不等常规自动选线（那要抓发布页，最长 12 秒），直接用磁盘缓存 + 内置种子探一遍，
 /// 找到第一条真能用的就切过去，让调用方马上重试。
 ///
-/// **硬约束**：用户手动选定的线路（含自定义线路）失败时这里拒绝切换，
-/// 只把 `reason: "manual"` 交回前端去提示 —— 自动流程不许动用户的选择。
+/// 软偏好口径：用户手动点选的官方/镜像线路为「优先线路」，不可用时允许自动 failover
+/// 切到可用候选并在恢复后回切；仅自定义站点（`is_custom_line`）拒绝自动换线。
 #[tauri::command]
 pub async fn line_failover(state: State<'_, Api>) -> Result<Value, String> {
     do_failover(&state, "failover", &[]).await
@@ -429,7 +442,7 @@ pub async fn line_failover_next(
 async fn do_failover(state: &State<'_, Api>, reason: &str, exclude: &[String]) -> Result<Value, String> {
     let selection = begin_line_selection()?;
     let previous = base();
-    if crate::net::is_manual_line() {
+    if crate::net::is_custom_line() {
         crate::playback_log::record("line.failover", json!({ "reason": "manual-keep", "manual": true }));
         return Ok(json!({
             "previous": previous, "base": previous, "switched": false,
