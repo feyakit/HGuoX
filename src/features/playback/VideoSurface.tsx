@@ -34,6 +34,7 @@ export function nearEndReached(duration: number, currentTime: number): boolean {
 const PAUSE_STOP_LOAD_GRACE_MS = 6000;
 const PAUSE_STOP_LOAD_MAX_MS = 12000;
 const PAUSE_RESUME_BUFFER_SECS = 6;
+const SEEK_WAIT_PROGRESS_SECONDS = 0.05;
 
 /**
  * 低内存设备（≤2GB）：缓冲按最小档，避免 MSE 前置缓冲把解码器内存顶穿。
@@ -136,8 +137,9 @@ type Props = {
   onPlaying?: () => void;
   onPause?: () => void;
   onWaiting?: () => void;
+  onSeekWaitResolved?: () => void;
   onEnded?: () => void;
-  onError?: (msg: string) => void;
+  onError?: (msg: string, nativeErrorCode?: number) => void;
   onClick?: () => void;
   className?: string;
 };
@@ -145,7 +147,7 @@ type Props = {
 /** 只负责「播」：hls.js + video 元素，控制条由外层渲染。 */
 const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
   { src, poster, autoPlay = true, active = true, measurementKey = src, diagnosticContext = {}, muted = false, loop = false, fit = "contain", volume = 1, rate = 1,
-    onTime, onDuration, onSize, onPlaying, onPause, onWaiting, onEnded, onError, onClick, className = "", transparentBg = false, ambientGlow = false, balanceVolume = false },
+    onTime, onDuration, onSize, onPlaying, onPause, onWaiting, onSeekWaitResolved, onEnded, onError, onClick, className = "", transparentBg = false, ambientGlow = false, balanceVolume = false },
   ref,
 ) {
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -154,6 +156,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
   const hlsRef = useRef<Hls | null>(null);
   const recoveryRef = useRef<HlsRecovery | null>(null);
   const nearEndFiredRef = useRef(false);
+  const seekWaitRef = useRef<{ src: string; position: number | null; advanced: boolean } | null>(null);
   /** 由下面挂载 hls 的那个 effect 填：让 activity / 可见性变化能重新校准 hls 内部 TaskLoop */
   const syncTaskLoopsRef = useRef<() => void>(() => {});
   /** 后台停加载是「我们停的」才由我们恢复，避免替 hls 决定它的加载状态 */
@@ -362,6 +365,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
     setReady(false);
     reportedSizeRef.current = { key: "", w: 0, h: 0 };
     nearEndFiredRef.current = false;
+    seekWaitRef.current = null;
     const resume = proxyRecovery.resume();
     const onVideoResize = () => reportSize(video);
     video.addEventListener("resize", onVideoResize);
@@ -554,8 +558,10 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
   }, [balanceVolume, active]);
 
   const handleVideoError = () => {
-    if (hlsRef.current || suspendedRef.current) return;
-    onError?.(mediaErrorMessage(videoRef.current?.error ?? null));
+    if (hlsRef.current || suspendedRef.current || !attachedSource.current || attachedSource.current !== latestSource.current) return;
+    const video = videoRef.current;
+    const error = video?.error ?? null;
+    onError?.(mediaErrorMessage(error), video?.getAttribute("src") ? error?.code : undefined);
   };
 
   return (
@@ -594,6 +600,25 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
       onTimeUpdate={(e) => {
         const v = e.target as HTMLVideoElement;
         reportSize(v);
+        /* 上游 #682：部分 WebView 在拖动到已缓冲片尾后发 waiting，恢复播放时不再补发 playing。
+           单次跳点不算续播：要求 seeked 后观察到连续两次真实进度推进再清转圈。 */
+        const seekWait = seekWaitRef.current;
+        if (seekWait && seekWait.src === src && seekWait.position !== null
+          && activity.isActive() && !v.paused && !v.seeking && !v.ended && v.readyState >= 2) {
+          const delta = v.currentTime - seekWait.position;
+          if (delta >= SEEK_WAIT_PROGRESS_SECONDS) {
+            if (seekWait.advanced) {
+              seekWaitRef.current = null;
+              onSeekWaitResolved?.();
+            } else {
+              seekWait.position = v.currentTime;
+              seekWait.advanced = true;
+            }
+          } else if (delta <= -SEEK_WAIT_PROGRESS_SECONDS) {
+            seekWait.position = v.currentTime;
+            seekWait.advanced = false;
+          }
+        }
         onTime?.(v.currentTime);
         // iOS 有时不触发 ended：靠近片尾自己补一次，保证自动连播
         if (!nearEndFiredRef.current && nearEndReached(v.duration, v.currentTime)) {
@@ -624,22 +649,37 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
         }
       }}
       onPause={() => { schedulePauseStop(); onPause?.(); }}
-      onWaiting={() => onWaiting?.()}
+      onWaiting={(e) => {
+        const v = e.target as HTMLVideoElement;
+        if (onSeekWaitResolved) {
+          seekWaitRef.current = v.seeking && !suspendedRef.current && attachedSource.current === latestSource.current
+            ? { src, position: null, advanced: false } : null;
+        }
+        onWaiting?.();
+      }}
       onSeeking={(e) => {
+        if (seekWaitRef.current) seekWaitRef.current.position = null;
         /* 用户拖原生进度条 / PiP 里 seek：如果此刻是我们停过流，按新位置续上 */
         resumeLoadFromPause((e.target as HTMLVideoElement).currentTime);
       }}
       onSeeked={(e) => {
-        if ((e.target as HTMLVideoElement).paused) schedulePauseStop();
+        const v = e.target as HTMLVideoElement;
+        const seekWait = seekWaitRef.current;
+        if (seekWait && seekWait.src === src) {
+          seekWait.position = v.currentTime;
+          seekWait.advanced = false;
+        }
+        if (v.paused) schedulePauseStop();
       }}
       onPlaying={(e) => {
+        seekWaitRef.current = null;
         clearPauseStopTimers();
         stoppedByPauseRef.current = false;
         setReady(true);
         reportSize(e.target as HTMLVideoElement);
         if (activity.isActive()) onPlaying?.();
       }}
-      onEnded={() => { schedulePauseStop(); if (activity.isActive()) onEnded?.(); }}
+      onEnded={() => { seekWaitRef.current = null; schedulePauseStop(); if (activity.isActive()) onEnded?.(); }}
       onError={handleVideoError}
     />
     </div>

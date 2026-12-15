@@ -2327,17 +2327,19 @@ export default function EpisodePlayer({ videoIds, startIndex = 0, title = "", mo
                   onPlaying={() => { if (isCurrentPlayback()) { setPaused(false); setWaiting(false); setErr(""); setSeriesEnded(false); setPlayingKey(playKey); setHoldFrame(false); } }}
                   onPause={() => { if (isCurrentPlayback()) setPaused(true); }}
                   onWaiting={() => { if (isCurrentPlayback()) setWaiting(true); }}
+                  onSeekWaitResolved={() => { if (playingKey === playKey && isCurrentPlayback()) setWaiting(false); }}
                   onEnded={() => {
                     if (!isCurrentPlayback()) return;
                     const next = episodes.find((e) => e.ep_num === curEp + 1);
                     if (next) { pickEp(next.ep_num); return; }
                     if (!endless) void openEndCard();
                   }}
-                  onError={(m) => {
+                  onError={(m, nativeErrorCode) => {
                     if (!isCurrentPlayback()) return;
-                    /* CDN token 过期会表现为 403/404/410 或 hls 的 networkError：
-                       自动重取一次播放地址再重试，不把这条错误丢给用户。 */
-                    if ((/\b(403|404|410)\b/.test(m) || /networkError/i.test(m)) && !playRetried.current[playKey]) {
+                    /* CDN token 过期（403/404/410 / networkError）或原生起播加载失败（上游 fc2fd59，
+                       MediaError code 2/4 且尚未起播）：自动重取一次播放地址再重试。 */
+                    const nativeStartFailed = playingKey !== playKey && (nativeErrorCode === 2 || nativeErrorCode === 4);
+                    if ((/\b(403|404|410)\b/.test(m) || /networkError/i.test(m) || nativeStartFailed) && !playRetried.current[playKey]) {
                       playRetried.current[playKey] = true;
                       setPlayUrls((prev) => { const next = { ...prev }; delete next[playKey]; return next; });
                       setHevcUrls((prev) => { const next = { ...prev }; delete next[playKey]; return next; });
