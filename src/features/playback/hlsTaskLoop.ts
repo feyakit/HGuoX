@@ -97,6 +97,8 @@ export type HlsTaskLoopInput = {
   video: HTMLVideoElement | null | undefined;
   /** 暂停 / 播完 / 页面隐藏 / 被上层页压住：三个循环全停 */
   idle: boolean;
+  /** 前台起播中（用户想播且尚未达到 HAVE_FUTURE_DATA）：忽略 video.play() 生效前的瞬时 paused=true */
+  starting?: boolean;
 };
 
 /**
@@ -105,12 +107,13 @@ export type HlsTaskLoopInput = {
  * 只看 video 元素（不看 React 状态）：调用点可以是 play/pause/ended/visibilitychange/
  * FRAG_BUFFERED 任何一个，谁先到都对结果一致。
  */
-export function syncHlsTaskLoops(hls: Hls | null, { video, idle }: HlsTaskLoopInput): void {
+export function syncHlsTaskLoops(hls: Hls | null, { video, idle, starting = false }: HlsTaskLoopInput): void {
   if (!hls) return;
   const gap = getHlsGapController(hls);
   const stream = getHlsStreamController(hls);
   const subtitle = getHlsSubtitleStreamController(hls);
-  const stopped = idle || !video || video.ended || video.paused || (typeof document !== "undefined" && document.hidden);
+  const paused = !!video?.paused && !starting;
+  const stopped = idle || !video || video.ended || paused || (typeof document !== "undefined" && document.hidden);
 
   try {
     if (gap) {

@@ -286,7 +286,6 @@ pub async fn line_auto(
     allow_override_manual: Option<bool>,
 ) -> Result<Value, String> {
     let selection = begin_line_selection()?;
-    crate::net::refresh_client();
     let pick = crate::lines::auto_pick().await;
     let allow_override = allow_override_manual.unwrap_or(true) && !crate::net::is_custom_line();
     let (previous, switched, cancelled) = apply_pick(&state, &pick, selection, allow_override)?;
@@ -380,7 +379,6 @@ pub async fn reset_line_denies(state: State<'_, Api>) -> Result<Value, String> {
 #[tauri::command]
 pub async fn line_try_main(state: State<'_, Api>) -> Result<Value, String> {
     let selection = begin_line_selection()?;
-    crate::net::refresh_client();
     let probe = crate::lines::try_main().await;
     let mut switched = false;
     let generation = LINE_SELECTION.lock().map_err(|_| "线路选择锁失败")?;
